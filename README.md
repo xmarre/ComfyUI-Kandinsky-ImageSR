@@ -420,8 +420,8 @@ Observations:
   from the reference costs PSNR. The metrics measure fidelity to one
   reference, not perceived quality.
 - Residual reconstruction made no consistent difference on JPEG inputs (at
-  0.5: +0.05 dB on the photographs, −0.08 dB on the chart at 1.2x; ±0.5 dB per
-  image). Without JPEG it was clearly better (2 portraits at 1.2x, strength
+  0.5: +0.05 dB on the photographs, −0.10 dB on the chart at 1.2x; −0.5 to
+  +0.6 dB per image). Without JPEG it was clearly better (2 portraits at 1.2x, strength
   0.5: 38.93 / 0.983 against 36.86 / 0.965 latent), because the VAE round
   trip itself loses more than the input degradation there (VAE only 36.72 dB,
   bicubic 45.49 dB).
