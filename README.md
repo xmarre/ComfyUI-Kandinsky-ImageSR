@@ -427,6 +427,12 @@ Observations:
   bicubic 45.49 dB).
 - `production_check`: the node's direct path reproduced the experiment's
   direct tiles exactly (maximum absolute difference 0).
+- Exact 2x control (one portrait, creativity 1): at strength 1.0 the
+  experiment's direct result is pixel-identical to calibrated 2x restoration,
+  as expected, since an exact 2x request uses the native tile grid.
+- All results above were generated with the current implementation; each run
+  directory carries a `manifest.json` (implementation digest, model and VAE
+  identity, precision, strengths).
 
 **Recommendation (provisional).** For direct restoration at about 1.2–1.5x,
 start with creativity 0–1 of the 2x family and `correction_strength` 0.5;
