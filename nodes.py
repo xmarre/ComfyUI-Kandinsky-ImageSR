@@ -276,7 +276,7 @@ class KandinskyImageSRUpscale(io.ComfyNode):
                         "on the creativity timestep t; only the size of the applied update changes. 1.0 (default) = "
                         "the official full correction. Lower values apply less of the correction and stay closer to "
                         "the bicubic input. 0 skips the transformer (VAE round trip only; with residual "
-                        "reconstruction the bicubic input is returned without any model work)."
+                        "reconstruction the bicubic input is returned without running either model)."
                     ),
                 ),
                 io.Combo.Input(

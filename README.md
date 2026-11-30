@@ -470,7 +470,9 @@ transformer stays conditioned on the creativity timestep:
 - `0` with `latent` reconstruction is the VAE round trip only: the
   transformer is neither loaded nor run, and the log reports no transformer
   evaluation. With `residual` reconstruction, `0` returns the sampled bicubic
-  input itself without loading or running either model.
+  input itself without running either model or moving it to the GPU (the VAE
+  is still resolved: a bundle's own VAE is read from disk if no VAE is
+  connected).
 - Values in between apply a proportionally smaller correction. This is a
   continuous, post-hoc scaling of one prediction, not a calibrated timestep.
 

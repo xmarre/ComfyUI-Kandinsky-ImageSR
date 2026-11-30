@@ -179,7 +179,12 @@ def _sha256(data: bytes) -> str:
 
 
 def _safetensors_identity(path: Path) -> dict:
-    """Size and header digest of a safetensors file (the header lists every tensor's dtype, shape and offsets)."""
+    """Size and header digest of a safetensors file (the header lists every tensor's dtype, shape and offsets).
+
+    This identifies the file layout cheaply; it does not prove the weight values (a file with edited
+    tensor values and an unchanged header has the same identity). Verify the checkpoint's published
+    SHA-256 separately when that matters.
+    """
     with open(path, "rb") as handle:
         prefix = handle.read(8)
         header = handle.read(int.from_bytes(prefix, "little")) if len(prefix) == 8 else b""
