@@ -567,7 +567,7 @@ def _direct_scale_text(grid) -> str:
     if not isinstance(grid, DirectGrid):
         return ""
     sy, sx = grid.virtual_height / grid.height, grid.virtual_width / grid.width
-    text = f"{sx:.4f}x" if abs(sx - sy) < 5e-4 else f"{sx:.4f}x horizontal, {sy:.4f}x vertical"
+    text = f"{sx:.4f}x" if f"{sx:.4f}" == f"{sy:.4f}" else f"{sx:.4f}x horizontal, {sy:.4f}x vertical"
     if (grid.virtual_height, grid.virtual_width) != (grid.out_height, grid.out_width):
         text += (
             f", {grid.out_width}x{grid.out_height} window at x={grid.offset_left}, y={grid.offset_top} of "

@@ -482,10 +482,10 @@ def test_direct_fractional_workflow_executes(env, io_dirs, monkeypatch):
     )
     wf = json.loads((ROOT / "example_workflows" / "08_Direct_Fractional_Restoration.json").read_text())
     up = next(n for n in wf["nodes"] if n["type"] == "KandinskyImageSRUpscale")
-    assert up["widgets_values"] == ["2x", 1, 0.25, 0, "auto", 1.2, "direct_fractional", 0.5, "latent"]
+    assert up["widgets_values"] == ["2x", 1, 0.25, 0, "auto", 1.2, "direct_fractional", 1.0, "latent"]
     _execute_workflow(ROOT / "example_workflows" / "08_Direct_Fractional_Restoration.json")
-    assert [(cls, o.correction_strength, o.residual) for cls, o in restorers] == [(direct.DirectRestorer, 0.5, False)]
-    saved = sorted((io_dirs / "output" / "kandinsky_sr").glob("direct1.2x_fam2x_c1_cs0.5_*.png"))
+    assert [(cls, o.correction_strength, o.residual) for cls, o in restorers] == [(direct.DirectRestorer, 1.0, False)]
+    saved = sorted((io_dirs / "output" / "kandinsky_sr").glob("direct1.2x_fam2x_c1_cs1.0_*.png"))
     assert saved and Image.open(saved[-1]).size == (36, 29)
 
 
@@ -522,6 +522,44 @@ def test_direct_fractional_comparison_workflow_executes(env, io_dirs, monkeypatc
         "cmp_direct1.2x_fam2x_c1_cs1.0": (36, 29),
         "cmp_direct1.2x_fam2x_c1_cs0.5": (36, 29),
     }
+
+
+@pytest.mark.parametrize(
+    "name,mode,prefix,size",
+    [
+        # 30x24 example image at 4 MP: 2236x1789, a 74.5x enlargement -> 4x restoration, then bicubic
+        ("10_Target_Resolution.json", "target_megapixels", "target_4mp", (2236, 1789)),
+        # 2048x2048 canvas, pad: content 2048x1638 (24 * 2048 / 30 = 1638.4)
+        ("11_Target_Dimensions.json", "target_dimensions", "target_2048x2048_pad", (2048, 2048)),
+    ],
+)
+def test_target_resolution_workflows_execute(env, io_dirs, monkeypatch, name, mode, prefix, size):
+    from PIL import Image
+
+    runtime = env["module"]("runtime")
+    direct = env["module"]("direct")
+    restorers = []
+    real_run = runtime.TiledRestorer.run
+    monkeypatch.setattr(
+        runtime.TiledRestorer,
+        "run",
+        lambda self, i, o: restorers.append((type(self), self.grid, o.correction_strength)) or real_run(self, i, o),
+    )
+    wf = json.loads((ROOT / "example_workflows" / name).read_text())
+    up = next(n for n in wf["nodes"] if n["type"] == "KandinskyImageSRUpscale")
+    assert up["widgets_values"] == [
+        "2x", 1, 0.25, 0, "auto", 0.0, "direct_fractional", 1.0, "latent", mode, 4.0, 2048, 2048, 2048, "pad",
+        "downsample", "passthrough", "restore_then_resize",
+    ]  # fmt: skip
+    _execute_workflow(ROOT / "example_workflows" / name)
+    [(cls, grid, strength)] = restorers
+    assert cls is direct.DirectRestorer and strength == 1.0
+    assert (grid.height, grid.width, grid.out_height, grid.out_width) == (24, 30, 96, 120)  # restored at 4x
+    saved = sorted((io_dirs / "output" / "kandinsky_sr").glob(f"{prefix}_*.png"))
+    assert saved and Image.open(saved[-1]).size == size
+    if mode == "target_dimensions":
+        pixels = torch.from_numpy(__import__("numpy").array(Image.open(saved[-1])))
+        assert not pixels[:205].any() and not pixels[-205:].any() and pixels[205:-205].any()  # 410 px of border
 
 
 def test_api_prompt_without_output_scale_validates_and_runs(env, io_dirs):
@@ -1465,3 +1503,526 @@ def test_direct_mode_releases_its_output_after_failure(env, monkeypatch):
     assert caught is not None
     gc.collect()
     assert refs and refs[0]() is None
+
+
+# ----------------------------------------------------------------------------- target resolution
+
+
+def _record_runs(env, monkeypatch):
+    runtime = env["module"]("runtime")
+    runs = []
+    real_run = runtime.TiledRestorer.run
+
+    def run(self, images, opts):
+        runs.append((type(self).__name__, self.grid, tuple(images.shape[1:3])))
+        return real_run(self, images, opts)
+
+    monkeypatch.setattr(runtime.TiledRestorer, "run", run)
+    return runs
+
+
+def _forbid_model_work(env, monkeypatch):
+    """Fail on any model loading or model stage (bypass branches must not reach them)."""
+    import comfy.model_management as mm
+
+    runtime = env["module"]("runtime")
+
+    def unused(*args, **kwargs):
+        raise AssertionError("this branch must not load or run a model")
+
+    for stage in ("encode", "transform", "decode"):
+        monkeypatch.setattr(runtime._ComfyBackend, stage, unused)
+    for name in ("resolve_vae", "build_rope", "estimate_tile_memory"):
+        monkeypatch.setattr(runtime, name, unused)
+    monkeypatch.setattr(runtime.TiledRestorer, "run", unused)
+    monkeypatch.setattr(mm, "load_models_gpu", unused)
+
+
+def _target(env, image, model=None, **kw):
+    runtime = env["module"]("runtime")
+    params = dict(restoration_mode="direct_fractional", creativity=1)
+    params.update(kw)
+    creativity = params.pop("creativity")
+    family = params.pop("family", 2)
+    return runtime.upscale(model if model is not None else _load(env), image, family, creativity, **params)
+
+
+def test_target_resolution_schema_defaults(env):
+    optional = env["upscale"].GET_NODE_INFO_V1()["input"]["optional"]
+    assert list(optional)[5:] == TARGET_INPUTS
+    assert _options(optional["resolution_mode"]) == [
+        "scale_factor", "target_megapixels", "target_longest_edge", "target_shortest_edge", "target_dimensions"
+    ]  # fmt: skip
+    assert optional["resolution_mode"][1]["default"] == "scale_factor"
+    assert {k: optional["target_megapixels"][1][k] for k in ("default", "min", "max")} == {
+        "default": 4.0, "min": 0.01, "max": 256.0
+    }  # fmt: skip
+    for name in ("target_edge", "target_width", "target_height"):
+        assert optional[name][0] == "INT" and optional[name][1]["default"] == 2048
+        assert (optional[name][1]["min"], optional[name][1]["max"]) == (1, 16384)
+    assert _options(optional["fit_mode"]) == ["pad", "crop", "stretch"] and optional["fit_mode"][1]["default"] == "pad"
+    assert _options(optional["oversized_input_policy"]) == ["downsample", "downsample_restore", "keep_original"]
+    assert optional["oversized_input_policy"][1]["default"] == "downsample"
+    assert _options(optional["at_target_policy"]) == ["passthrough", "restore"]
+    assert optional["at_target_policy"][1]["default"] == "passthrough"
+    assert _options(optional["large_upscale_policy"]) == ["error", "restore_then_resize"]
+    assert optional["large_upscale_policy"][1]["default"] == "error"
+
+
+def test_scale_factor_mode_ignores_the_target_settings(env):
+    model = _load(env)
+    image = _rgba()
+    for scale in (0.0, 1.5):
+        before = _run(env, model, image, output_scale=scale)
+        junk = dict(target_megapixels=-1.0, target_edge=0, target_width=0, target_height=0, fit_mode="?")
+        policies = dict(oversized_input_policy="?", at_target_policy="?", large_upscale_policy="?")
+        after = _run(env, model, image, output_scale=scale, resolution_mode="scale_factor", **junk, **policies)
+        assert torch.equal(before, after)
+
+
+def test_target_modes_ignore_output_scale(env):
+    runtime = env["module"]("runtime")
+    model = _load(env)
+    out, stats = runtime.upscale(
+        model, _image(), 2, 1, output_scale=float("nan"), restoration_mode="direct_fractional",
+        resolution_mode="target_longest_edge", target_edge=67,
+    )  # fmt: skip
+    assert out.shape[1:3] == (48, 67) and stats.output_size == (48, 67)
+
+
+@pytest.mark.parametrize("mode", ["direct_fractional", "calibrated"])
+def test_target_geometry_equal_to_an_explicit_scale_runs_the_identical_restoration(env, monkeypatch, mode):
+    """target_longest_edge=67 of a 40x56 input is 48x67, exactly what output_scale 1.2 gives."""
+    runtime = env["module"]("runtime")
+    model = _load(env)
+    for image in (_image(batch=2, h=40, w=56), _rgba(batch=1, h=40, w=56)):
+        runs = _record_runs(env, monkeypatch)
+        explicit, explicit_stats = runtime.upscale(
+            model, image, 2, 1, output_scale=1.2, restoration_mode=mode, correction_strength=0.7
+        )
+        targeted, stats = runtime.upscale(
+            model, image, 2, 1, restoration_mode=mode, correction_strength=0.7,
+            resolution_mode="target_longest_edge", target_edge=67,
+        )  # fmt: skip
+        assert len(runs) == 2 and runs[0] == runs[1]  # same restorer, grid and input
+        assert explicit.dtype == targeted.dtype and torch.equal(explicit, targeted)
+        assert (stats.tiles, stats.transformer_evaluations) == (explicit_stats.tiles, explicit_stats.tiles)
+        assert stats.restoration_size == explicit_stats.restoration_size
+        assert stats.output_size == stats.target_size == (48, 67) and stats.plan_branch == "restore"
+        monkeypatch.undo()
+
+
+def test_target_megapixels_restores_directly_at_the_target_size_without_a_native_pass(env, monkeypatch):
+    runtime = env["module"]("runtime")
+    direct = env["module"]("direct")
+    resolution = env["module"]("resolution")
+    runs = _record_runs(env, monkeypatch)
+    image = _image(h=33, w=47)
+    out, stats = _target(env, image, resolution_mode="target_megapixels", target_megapixels=0.0025)
+    expected = resolution.resolve_target(33, 47, "target_megapixels", target_megapixels=0.0025).content_size
+    assert expected == (42, 60) and out.shape[1:3] == expected
+    [(cls, grid, source)] = runs
+    assert cls == "DirectRestorer" and isinstance(grid, direct.DirectGrid) and source == (33, 47)
+    assert (grid.out_height, grid.out_width) == expected and stats.tiles == grid.num_tiles
+    assert stats.resampling == [] and not stats.model_bypassed
+    assert stats.transformer_evaluations == stats.tiles == stats.transformer_tiles_submitted
+    del runtime
+
+
+def test_restoration_settings_are_passed_through_unchanged(env, monkeypatch):
+    runtime = env["module"]("runtime")
+    options = []
+    real_run = runtime.TiledRestorer.run
+    monkeypatch.setattr(runtime.TiledRestorer, "run", lambda self, i, o: options.append(o) or real_run(self, i, o))
+    _target(
+        env, _image(), creativity=3, family=4, correction_strength=0.4, reconstruction="residual",
+        resolution_mode="target_shortest_edge", target_edge=50,
+    )  # fmt: skip
+    [o] = options
+    assert o.timestep == 0.29 and o.correction_strength == 0.4 and o.residual  # 4x family, creativity 3
+
+
+def test_folder_sequence_with_one_configuration(env, monkeypatch):
+    """Differently sized images, one after another, through one node configuration and one model."""
+    import comfy.model_management as mm
+
+    resolution = env["module"]("resolution")
+    model = _load(env)
+    loads = []
+    real_load = mm.load_models_gpu
+    monkeypatch.setattr(mm, "load_models_gpu", lambda m, **kw: loads.append(len(m)) or real_load(m, **kw))
+    settings = dict(
+        upscale_factor="2x", creativity=1, restoration_mode="direct_fractional", resolution_mode="target_megapixels",
+        target_megapixels=0.0025, large_upscale_policy="restore_then_resize",
+    )  # fmt: skip
+    # scaled-down versions of 640x960, 1024x1024, 1920x1080, 1361x1357 and 4576x4576 (height, width)
+    sizes = [(36, 24), (38, 38), (27, 48), (34, 34), (115, 115)]
+    results = []
+    for h, w in sizes + sizes[:2]:
+        image = _image(h=h, w=w, seed=h * w)
+        out = _run(env, model, image, **settings)
+        geometry = resolution.resolve_target(h, w, "target_megapixels", target_megapixels=0.0025)
+        assert out.shape == (1, *geometry.canvas_size, 3)
+        results.append(out)
+    assert [r.shape[1:3] for r in results[:5]] == [(61, 41), (50, 50), (38, 67), (50, 50), (50, 50)]
+    # the last image is oversized: resized only, no model loaded for it
+    assert loads == [2, 2, 2, 2, 2, 2]
+    # repeating an input gives the same result: no state carried between images
+    assert torch.equal(results[5], results[0]) and torch.equal(results[6], results[1])
+
+
+def test_heterogeneous_image_list_is_planned_per_image_through_prompt_executor(env, io_dirs):
+    """A loader emitting a list of differently sized images runs the node once per image."""
+    import nodes
+
+    class TestImageList:
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {}}
+
+        RETURN_TYPES = ("IMAGE",)
+        OUTPUT_IS_LIST = (True,)
+        FUNCTION = "load"
+        CATEGORY = "testing"
+
+        def load(self):
+            return ([_image(h=h, w=w, seed=h) for h, w in [(36, 24), (27, 48), (115, 115)]],)
+
+    sizes = []
+
+    class TestRecordSizes:
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {"images": ("IMAGE",)}}
+
+        RETURN_TYPES = ()
+        OUTPUT_NODE = True
+        INPUT_IS_LIST = True
+        FUNCTION = "record"
+        CATEGORY = "testing"
+
+        def record(self, images):
+            sizes.extend(tuple(i.shape[1:3]) for i in images)
+            return {}
+
+    nodes.NODE_CLASS_MAPPINGS.update(TestImageList=TestImageList, TestRecordSizes=TestRecordSizes)
+    try:
+        widgets = dict(
+            upscale_factor="2x", creativity=1, overlap=0.25, tile_batch_size=0, accumulation_device="auto",
+            output_scale=0.0, restoration_mode="direct_fractional", correction_strength=1.0, reconstruction="latent",
+            resolution_mode="target_longest_edge", target_edge=60, target_width=2048, target_height=2048,
+            fit_mode="pad", oversized_input_policy="downsample", at_target_policy="passthrough",
+            large_upscale_policy="error",
+        )  # fmt: skip
+        prompt = {
+            "1": {"class_type": "KandinskyImageSRLoader", "inputs": {
+                "model_name": "Kandinsky-ImageSR-2.0", "weight_dtype": "bf16", "vae_dtype": "fp32"}},
+            "2": {"class_type": "TestImageList", "inputs": {}},
+            "3": {"class_type": "KandinskyImageSRUpscale", "inputs": {
+                "sr_model": ["1", 0], "image": ["2", 0], **widgets}},
+            "4": {"class_type": "TestRecordSizes", "inputs": {"images": ["3", 0]}},
+        }  # fmt: skip
+        _execute_prompt(prompt)
+    finally:
+        del nodes.NODE_CLASS_MAPPINGS["TestImageList"], nodes.NODE_CLASS_MAPPINGS["TestRecordSizes"]
+    assert sizes == [(60, 40), (34, 60), (60, 60)]
+
+
+def _execute_prompt(prompt):
+    import inspect
+
+    import execution
+
+    class Server:
+        client_id = None
+        last_node_id = None
+
+        def send_sync(self, *args, **kwargs):
+            pass
+
+        def queue_updated(self):
+            pass
+
+    valid = asyncio.run(execution.validate_prompt("run", prompt, None))
+    assert valid[0], valid[1]
+    kwargs = {}
+    if "cache_args" in inspect.signature(execution.PromptExecutor.__init__).parameters:
+        kwargs["cache_args"] = {"lru": 0, "ram": 0.0, "ram_inactive": 0.0}
+    executor = execution.PromptExecutor(Server(), **kwargs)
+    executor.execute(prompt, "run", {}, valid[2])
+    assert executor.success, executor.status_messages[-3:]
+
+
+@pytest.mark.parametrize("image", [_image(h=115, w=97), _rgba(batch=2, h=115, w=97)], ids=["rgb", "rgba"])
+def test_oversized_downsample_runs_no_model_and_is_the_antialiased_resize(env, monkeypatch, image):
+    runtime = env["module"]("runtime")
+    model = _load(env)
+    _forbid_model_work(env, monkeypatch)
+    out, stats = _target(env, image, model, resolution_mode="target_longest_edge", target_edge=60)
+    assert out.shape[1:3] == (60, 51)
+    expected = runtime.resize_rgb(image[..., :3], (60, 51))
+    torch.testing.assert_close(out[..., :3], expected, rtol=0, atol=0)
+    if image.shape[-1] == 4:
+        alpha = torch.nn.functional.interpolate(
+            image[..., 3:].movedim(-1, 1), size=(60, 51), mode="bilinear", antialias=True
+        )
+        torch.testing.assert_close(out[..., 3:], alpha.clamp(0, 1).movedim(1, -1), rtol=0, atol=0)
+    assert stats.model_bypassed and stats.plan_branch == "downsample"
+    assert stats.tiles == stats.transformer_evaluations == stats.transformer_tiles_submitted == 0
+    assert stats.restoration_size is None and stats.resampling == ["resize 97x115 -> 51x60 (antialiased bicubic)"]
+
+
+def test_keep_original_and_plain_passthrough_return_the_input_itself(env, monkeypatch):
+    model = _load(env)
+    _forbid_model_work(env, monkeypatch)
+    big = _rgba(h=80, w=80)
+    out, stats = _target(
+        env, big, model, resolution_mode="target_megapixels", target_megapixels=0.0025,
+        oversized_input_policy="keep_original",
+    )  # fmt: skip
+    assert out is big and stats.output_size == (80, 80) and stats.target_size == (50, 50) and stats.model_bypassed
+    exact = _image(h=50, w=50).to(torch.float16)
+    out, stats = _target(env, exact, model, resolution_mode="target_megapixels", target_megapixels=0.0025)
+    assert out is exact and stats.plan_branch == "passthrough" and stats.resampling == []
+
+
+@pytest.mark.parametrize("fit", ["pad", "crop"])
+def test_passthrough_with_a_canvas_operation_keeps_values_and_dtype(env, monkeypatch, fit):
+    model = _load(env)
+    _forbid_model_work(env, monkeypatch)
+    image = _rgba(h=40, w=40).to(torch.float64) * 1.5 - 0.25  # out of range values are kept as they are
+    canvas = dict(target_width=40, target_height=60) if fit == "pad" else dict(target_width=40, target_height=40)
+    if fit == "crop":
+        image = _rgba(h=50, w=40).to(torch.float64)
+    out, stats = _target(env, image, model, resolution_mode="target_dimensions", fit_mode=fit, **canvas)
+    assert out.dtype == torch.float64 and stats.plan_branch == "passthrough"
+    if fit == "pad":
+        assert out.shape[1:3] == (60, 40)
+        assert torch.equal(out[:, 10:50], image) and not out[:, :10].any() and not out[:, 50:].any()
+    else:
+        assert out.shape[1:3] == (40, 40) and torch.equal(out, image[:, 5:45])
+
+
+def test_at_target_restore_runs_direct_restoration_at_one_x(env, monkeypatch):
+    direct = env["module"]("direct")
+    runs = _record_runs(env, monkeypatch)
+    out, stats = _target(
+        env, _image(h=50, w=50), resolution_mode="target_megapixels", target_megapixels=0.0025,
+        at_target_policy="restore",
+    )  # fmt: skip
+    [(cls, grid, source)] = runs
+    assert isinstance(grid, direct.DirectGrid) and source == (50, 50) and (grid.out_height, grid.out_width) == (50, 50)
+    assert out.shape[1:3] == (50, 50) and stats.plan_branch == "restore_at_target" and stats.tiles == 1
+
+
+def test_downsample_restore_restores_only_target_resolution_tiles(env, monkeypatch):
+    runs = _record_runs(env, monkeypatch)
+    image = _rgba(batch=1, h=300, w=300)
+    out, stats = _target(
+        env,
+        image,
+        resolution_mode="target_megapixels",
+        target_megapixels=0.04,
+        oversized_input_policy="downsample_restore",
+    )
+    [(cls, grid, source)] = runs
+    assert source == (200, 200) and (grid.out_height, grid.out_width) == (200, 200)
+    assert grid.num_tiles == 4 and stats.tiles == 4  # 2x2 tiles of 128 px at 200 px, not the 300 px input's 3x3
+    assert out.shape == (1, 200, 200, 4) and stats.plan_branch == "downsample_restore"
+    assert stats.resampling == ["reduce 300x300 -> 200x200 (antialiased bicubic, before restoration)"]
+
+
+def test_large_upscale_error_happens_before_any_model_work(env, monkeypatch):
+    resolution = env["module"]("resolution")
+    model = _load(env)
+    _forbid_model_work(env, monkeypatch)
+    with pytest.raises(resolution.ResolutionError, match=r"10x10 -> 50x50.*at most 4x.*restore_then_resize"):
+        _target(env, _image(h=10, w=10), model, resolution_mode="target_megapixels", target_megapixels=0.0025)
+
+
+@pytest.mark.parametrize("family", [2, 4])
+def test_restore_then_resize_restores_at_four_x_then_enlarges(env, monkeypatch, family):
+    direct = env["module"]("direct")
+    runs = _record_runs(env, monkeypatch)
+    out, stats = _target(
+        env, _rgba(batch=1, h=10, w=12), family=family, resolution_mode="target_longest_edge", target_edge=60,
+        large_upscale_policy="restore_then_resize",
+    )  # fmt: skip
+    [(cls, grid, source)] = runs
+    assert source == (10, 12) and (grid.out_height, grid.out_width) == (40, 48)
+    assert isinstance(grid, direct.DirectGrid) == (family == 2)  # the 4x family's native grid at exactly 4x
+    assert out.shape == (1, 50, 60, 4) and stats.restoration_size == (40, 48) and stats.output_size == (50, 60)
+    assert stats.resampling == ["bicubic enlargement beyond the restoration range 48x40 -> 60x50 (antialiased bicubic)"]
+
+
+def test_calibrated_target_mode_uses_the_family_limit(env, monkeypatch):
+    resolution = env["module"]("resolution")
+    model = _load(env)
+    with pytest.raises(resolution.ResolutionError, match="at most 2x"):
+        _target(env, _image(h=10, w=10), model, restoration_mode="calibrated", resolution_mode="target_edge"
+                if False else "target_longest_edge", target_edge=30)  # fmt: skip
+    runs = _record_runs(env, monkeypatch)
+    out, stats = _target(
+        env, _image(h=10, w=10), model, restoration_mode="calibrated", resolution_mode="target_longest_edge",
+        target_edge=30, large_upscale_policy="restore_then_resize",
+    )  # fmt: skip
+    assert [r[0] for r in runs] == ["TiledRestorer"] and out.shape[1:3] == (30, 30)
+    assert stats.restoration_size == (20, 20)
+
+
+def test_pad_places_the_restored_content_on_a_zero_canvas(env):
+    image = _rgba(batch=1, h=40, w=20)
+    out, stats = _target(env, image, resolution_mode="target_dimensions", target_width=50, target_height=50)
+    # content 25x50 (width x height), centred: 12 px left, 13 px right
+    assert out.shape == (1, 50, 50, 4) and stats.restoration_size == (50, 25)
+    assert not out[:, :, :12].any() and not out[:, :, 37:].any()
+    assert (out[:, :, 12:37, 3] > 0).any() and stats.output_size == (50, 50)
+
+
+def test_crop_restores_only_the_window_and_crops_alpha_consistently(env, monkeypatch):
+    runtime = env["module"]("runtime")
+    runs = _record_runs(env, monkeypatch)
+    image = _rgba(batch=1, h=30, w=60)
+    out, stats = _target(
+        env, image, resolution_mode="target_dimensions", target_width=40, target_height=40, fit_mode="crop"
+    )
+    [(cls, grid, source)] = runs
+    # cover 40x80 (height x width), window at x = 20
+    assert source == (30, 60) and (grid.out_height, grid.out_width) == (40, 40)
+    assert (grid.virtual_height, grid.virtual_width, grid.offset_top, grid.offset_left) == (40, 80, 0, 20)
+    alpha = runtime._resize_alpha(image[..., 3:], (40, 80))[:, :, 20:60]
+    assert out.shape == (1, 40, 40, 4) and torch.equal(out[..., 3:], alpha)
+
+
+def test_stretch_reduces_the_shrinking_side_and_restores_the_other(env, monkeypatch):
+    runs = _record_runs(env, monkeypatch)
+    out, stats = _target(
+        env, _image(h=30, w=60), resolution_mode="target_dimensions", target_width=40, target_height=60,
+        fit_mode="stretch",
+    )  # fmt: skip
+    [(cls, grid, source)] = runs
+    assert source == (30, 40) and (grid.out_height, grid.out_width) == (60, 40)
+    assert out.shape[1:3] == (60, 40)
+    assert stats.resampling == ["reduce 60x30 -> 40x30 (antialiased bicubic, before restoration)"]
+
+
+def test_target_mode_cancellation_between_stages(env, monkeypatch):
+    import comfy.model_management as mm
+
+    runtime = env["module"]("runtime")
+    model = _load(env)
+    runs = []
+    real_reduce = runtime._reduce_input
+
+    def reduce_then_cancel(*args):
+        result = real_reduce(*args)
+        mm.interrupt_current_processing(True)
+        return result
+
+    monkeypatch.setattr(runtime._ComfyBackend, "encode", lambda *a: runs.append(1))
+    monkeypatch.setattr(runtime, "_reduce_input", reduce_then_cancel)
+    try:
+        with pytest.raises(mm.InterruptProcessingException):
+            _target(
+                env, _image(h=300, w=300), model, resolution_mode="target_megapixels", target_megapixels=0.04,
+                oversized_input_policy="downsample_restore",
+            )  # fmt: skip
+    finally:
+        mm.interrupt_current_processing(False)
+    assert not runs
+    composed = []
+    real_run = runtime.TiledRestorer.run
+
+    def run_then_cancel(self, images, opts):
+        result = real_run(self, images, opts)
+        mm.interrupt_current_processing(True)
+        return result
+
+    monkeypatch.undo()
+    monkeypatch.setattr(runtime.TiledRestorer, "run", run_then_cancel)
+    monkeypatch.setattr(runtime, "_compose", lambda *a: composed.append(1))
+    try:
+        with pytest.raises(mm.InterruptProcessingException):
+            _target(env, _image(h=30, w=30), model, resolution_mode="target_longest_edge", target_edge=40)
+    finally:
+        mm.interrupt_current_processing(False)
+    assert not composed
+    # cancellation inside a resize-only branch
+    monkeypatch.undo()
+    mm.interrupt_current_processing(True)
+    try:
+        with pytest.raises(mm.InterruptProcessingException):
+            _target(env, _image(h=90, w=90), model, resolution_mode="target_longest_edge", target_edge=40)
+    finally:
+        mm.interrupt_current_processing(False)
+
+
+def test_resize_only_out_of_memory_in_system_memory_raises_the_assembly_error(env, monkeypatch):
+    runtime = env["module"]("runtime")
+    model = _load(env)
+    _forbid_model_work(env, monkeypatch)
+
+    def fail(*args):
+        raise torch.cuda.OutOfMemoryError("out of memory")
+
+    monkeypatch.setattr(runtime, "resize_rgb", fail)
+    with pytest.raises(runtime.OutputAssemblyError, match=r"not enough system memory to assemble the 40x40 output"):
+        _target(env, _image(h=90, w=90), model, resolution_mode="target_longest_edge", target_edge=40)
+
+
+def test_target_restoration_releases_its_output_and_reduced_input_after_failure(env, monkeypatch):
+    runtime = env["module"]("runtime")
+    model = _load(env)
+    refs = []
+    real_run = runtime.TiledRestorer.run
+
+    def run(self, images, opts):
+        refs.append(weakref.ref(images if images._base is None else images._base))
+        output, stats = real_run(self, images, opts)
+        refs.append(weakref.ref(output))
+        return output, stats
+
+    def fail(*args):
+        raise RuntimeError("assembly failed")
+
+    monkeypatch.setattr(runtime.TiledRestorer, "run", run)
+    monkeypatch.setattr(runtime, "_compose", fail)
+    with pytest.raises(RuntimeError, match="assembly failed") as info:
+        _target(
+            env, _image(h=300, w=300), model, resolution_mode="target_megapixels", target_megapixels=0.04,
+            oversized_input_policy="downsample_restore",
+        )  # fmt: skip
+    del info
+    gc.collect()
+    assert refs and all(r() is None for r in refs)
+
+
+def test_target_restoration_budget_includes_the_canvas_for_device_resident_outputs(env, monkeypatch):
+    import comfy.model_management as mm
+
+    runtime = env["module"]("runtime")
+    model = _load(env)
+    gpu = torch.device("cuda", 0)
+    requested = []
+
+    class Planned(Exception):
+        pass
+
+    def plan(models, memory_required=0, **kwargs):
+        requested.append(memory_required)
+        raise Planned
+
+    monkeypatch.setattr(model.patcher, "load_device", gpu)
+    monkeypatch.setattr(mm, "intermediate_device", lambda: gpu)
+    monkeypatch.setattr(mm, "load_models_gpu", plan)
+    image = _rgba(batch=2, h=100, w=80)
+    with pytest.raises(Planned):
+        _target(
+            env, image, model, tile_batch_size=1, accumulation_device="cpu", resolution_mode="target_dimensions",
+            target_width=200, target_height=200,
+        )  # fmt: skip
+    grid = runtime.plan_grid(100, 80, (200, 160), 2, model.config.tile_size, 0.25)
+    per_tile = runtime.estimate_tile_memory(model, model.bundled_vae()).per_tile
+    canvas = 2 * 200 * 200 * 4 * 4
+    alpha = 2 * 2 * 200 * 160 * 4
+    assert requested == [max(per_tile, canvas + alpha) + runtime.output_buffer_bytes(2, grid)]

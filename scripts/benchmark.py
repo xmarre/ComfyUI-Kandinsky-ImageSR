@@ -20,6 +20,13 @@ not need the transformer (correction strength 0) still runs with it resident.
 output; ``transformer_tiles_submitted`` also counts work discarded by
 out-of-memory retries.
 
+``--targets`` adds target-resolution requests (alone, they replace the default
+``--output-scales``)
+(``megapixels=4``, ``longest_edge=5491``, ``shortest_edge=1024`` or
+``dimensions=2048x2048[:pad|crop|stretch]``), planned per input exactly as in
+the node; each repetition then also records the plan branch, the restoration
+size and the conventional resampling steps.
+
 Example::
 
     python scripts/benchmark.py --comfyui /path/to/ComfyUI \
@@ -80,6 +87,30 @@ class DeviceMemorySampler:
         self.peak = max(self.peak, self.used())
 
 
+def parse_target(text: str) -> tuple[str, dict]:
+    """``megapixels=4`` etc. -> (text, keyword arguments of ``runtime.upscale``)."""
+    kind, _, value = text.partition("=")
+    try:
+        if kind == "megapixels":
+            return text, {"resolution_mode": "target_megapixels", "target_megapixels": float(value)}
+        if kind in ("longest_edge", "shortest_edge"):
+            return text, {"resolution_mode": f"target_{kind}", "target_edge": int(value)}
+        if kind == "dimensions":
+            size, _, fit = value.partition(":")
+            width, height = (int(v) for v in size.split("x"))
+            return text, {
+                "resolution_mode": "target_dimensions",
+                "target_width": width,
+                "target_height": height,
+                "fit_mode": fit or "pad",
+            }
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError(
+        f"invalid target {text!r}; use megapixels=4, longest_edge=2048, shortest_edge=1024 or dimensions=2048x2048:pad"
+    )
+
+
 def _loaded_bytes(patcher) -> int | None:
     loaded = getattr(patcher, "loaded_size", None)
     return int(loaded()) if callable(loaded) else None
@@ -103,8 +134,9 @@ def main() -> None:
         "--output-scales",
         type=float,
         nargs="+",
-        default=[0.0],
-        help="final output scales (0 = native size); a fractional scale adds the final resize to the timing",
+        default=None,
+        help="final output scales (0 = native size; the default unless --targets is given); a fractional scale adds "
+        "the final resize to the timing",
     )
     parser.add_argument("--weight-dtype", default="bf16", choices=["default", "bf16", "fp32"])
     parser.add_argument("--warmup", type=int, default=1)
@@ -122,6 +154,18 @@ def main() -> None:
     )
     parser.add_argument("--reconstructions", nargs="+", default=["latent"], choices=["latent", "residual"])
     parser.add_argument(
+        "--targets",
+        type=parse_target,
+        nargs="+",
+        help="target-resolution requests instead of --output-scales, e.g. megapixels=4 longest_edge=5491 "
+        "dimensions=2048x2048:crop",
+    )
+    parser.add_argument(
+        "--oversized-input-policy", default="downsample", choices=["downsample", "downsample_restore", "keep_original"]
+    )
+    parser.add_argument("--at-target-policy", default="passthrough", choices=["passthrough", "restore"])
+    parser.add_argument("--large-upscale-policy", default="error", choices=["error", "restore_then_resize"])
+    parser.add_argument(
         "--stages",
         action="store_true",
         help="time input sampling, encode, transformer, decode, accumulation and output assembly "
@@ -132,6 +176,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.repeats < 1 or args.warmup < 0:
         parser.error("--repeats must be at least 1 and --warmup non-negative")
+    if args.output_scales is None:
+        args.output_scales = [] if args.targets else [0.0]
 
     from _comfy_bootstrap import bootstrap
 
@@ -189,6 +235,7 @@ def main() -> None:
         # input tiles: native bicubic enlargement or direct sampling
         instrument(TiledRestorer, "_model_pixels", "input_sampling")
         instrument(DirectRestorer, "_model_pixels", "input_sampling")
+        instrument(runtime, "_reduce_input", "input_reduction")
         instrument(TiledRestorer, "_commit", "accumulation")
         instrument(TiledRestorer, "_finalize", "accumulation")
         # output assembly includes the final resize when there is one
@@ -209,17 +256,26 @@ def main() -> None:
     for size in args.sizes:
         image = torch.rand(1, size, size, 3, generator=gen)
         for factor in args.factors:
-            for batch, acc, output_scale, mode, strength, reconstruction in (
+            sizes = [(o, None) for o in args.output_scales] + [(0.0, t) for t in args.targets or []]
+            for batch, acc, (output_scale, target), mode, strength, reconstruction in (
                 (b, a, o, m, cs, r)
                 for b in args.tile_batch_sizes
                 for a in args.accumulation
-                for o in args.output_scales
+                for o in sizes
                 for m in args.restoration_modes
                 for cs in args.correction_strengths
                 for r in args.reconstructions
                 # calibrated output scales above the native factor are invalid for it
-                if o <= (4 if m == "direct_fractional" else factor)
+                if o[1] is not None or o[0] <= (4 if m == "direct_fractional" else factor)
             ):
+                target_kwargs = {}
+                if target is not None:
+                    target_kwargs = dict(
+                        target[1],
+                        oversized_input_policy=args.oversized_input_policy,
+                        at_target_policy=args.at_target_policy,
+                        large_upscale_policy=args.large_upscale_policy,
+                    )
                 repetitions = []
                 if args.unload_between_configs:
                     mm.unload_all_models()
@@ -247,6 +303,7 @@ def main() -> None:
                             restoration_mode=mode,
                             correction_strength=strength,
                             reconstruction=reconstruction,
+                            **target_kwargs,
                         )
                         _sync(device)
                         seconds = time.perf_counter() - t
@@ -271,6 +328,10 @@ def main() -> None:
                         "effective_batch": stats.final_batch_size,
                         "batch_sizes": sorted(set(stats.batch_sizes)),
                         "oom_retries": stats.oom_retries,
+                        "plan_branch": stats.plan_branch,
+                        "restoration_size": list(stats.restoration_size) if stats.restoration_size else None,
+                        "resampling": stats.resampling,
+                        "model_bypassed": stats.model_bypassed,
                     }
                     if device.type == "cuda":
                         rep["peak_allocated_gib"] = torch.cuda.max_memory_allocated(device) / 1024**3
@@ -292,12 +353,13 @@ def main() -> None:
                     "tile_batch_size": batch,
                     "accumulation": acc,
                     "output_scale": output_scale,
+                    "target": None if target is None else target[0],
                     "restoration_mode": mode,
                     "correction_strength": strength,
                     "reconstruction": reconstruction,
                     "median_seconds": median,
                     "min_seconds": min(times),
-                    "tiles_per_second": repetitions[0]["tiles"] / median,
+                    "tiles_per_second": repetitions[0]["tiles"] / median if median > 0 else None,
                     # aggregated over all measured repetitions, not taken from the last one
                     "effective_batches": sorted({r["effective_batch"] for r in repetitions}),
                     "oom_retries_total": sum(r["oom_retries"] for r in repetitions),

@@ -17,10 +17,15 @@ super-resolution and image restoration model from Kandinsky Lab.
 - Optional final output scale between 1x and the native factor (for example
   restore at 2x and return 1.2x), produced by resizing the finished
   restoration.
-- Experimental direct fractional restoration: restore directly at 1.0x–4.0x
-  with fewer model evaluations (a 4576² input at 1.2x needs 49 tiles instead of
-  144), with an adjustable correction strength. Uncalibrated; see
-  [Direct fractional restoration](#direct-fractional-restoration-experimental).
+- Direct fractional restoration: restore directly at 1.0x–4.0x with fewer
+  model evaluations (a 4576² input at 1.2x needs 49 tiles instead of 144), with
+  an adjustable correction strength. Uncalibrated; see
+  [Direct fractional restoration](#direct-fractional-restoration).
+- Automatic target resolution for folders of mixed sizes: one node setting
+  turns every input into about N megapixels, a fixed longest or shortest edge,
+  or an exact canvas (pad, crop or stretch), with explicit policies for inputs
+  that are already large enough or too small; see
+  [Target resolution](#target-resolution).
 - Automatic tile batching, GPU or CPU blend accumulation, and out-of-memory
   recovery that never duplicates or drops tiles.
 
@@ -175,18 +180,28 @@ clear error if it receives another pack's model object.
 |---|---|---|---|
 | `sr_model` | – | | From the loader. |
 | `image` | – | | ComfyUI `IMAGE` (RGB or RGBA, any size, any batch). |
-| `upscale_factor` (shown as *native restoration scale*) | `2x` | `2x`, `4x` | Scale at which the model restores; sets tile geometry, cost and the meaning of creativity. Without `output_scale` the output is exactly `width × factor` by `height × factor`. |
+| `upscale_factor` (shown as *native scale / calibration family*) | `2x` | `2x`, `4x` | The calibrated timestep table creativity selects from. In `calibrated` mode also the scale the model restores at (tile geometry, cost). With `resolution_mode = scale_factor` and `output_scale` 0 the output is exactly `width × factor` by `height × factor`. |
 | `creativity` | 4 | 0–8 | Calibrated correction strength (see below). 4 is the official default. |
 | `overlap` | 0.25 | 0.05–0.75 | Fraction of each input tile shared with its neighbour. 0.25 is the official default. |
 | `tile_batch_size` | 0 | 0–64 | Tiles processed together; 0 = automatic. |
 | `accumulation_device` | `auto` | `auto`, `cpu`, `gpu` | Where the FP32 blend buffer lives. |
 | `vae` (optional) | – | | FLUX.1 VAE from Load VAE. Required for the single-file checkpoint; replaces a bundle's own VAE. |
-| `output_scale` (optional) | 0 | 0, or 1.0 to the native factor (direct mode: 1.0–4.0) | Final size relative to the input; 0 = native size. See [Output scale](#output-scale). |
-| `restoration_mode` (optional) | `calibrated` | `calibrated`, `direct_fractional` | Resize a native restoration, or restore directly at `output_scale` (experimental). See [Direct fractional restoration](#direct-fractional-restoration-experimental). |
+| `output_scale` (optional) | 0 | 0, or 1.0 to the native factor (direct mode: 1.0–4.0) | `scale_factor` mode only: final size relative to the input; 0 = native size. See [Output scale](#output-scale). |
+| `restoration_mode` (optional) | `calibrated` | `calibrated`, `direct_fractional` | Resize a native restoration, or restore directly at the requested size (uncalibrated). See [Direct fractional restoration](#direct-fractional-restoration). |
 | `correction_strength` (optional) | 1.0 | 0–1 | Multiplier of the applied correction, `z − s·t·v`; 1.0 = official, 0 = VAE round trip without the transformer. |
 | `reconstruction` (optional) | `latent` | `latent`, `residual` | `residual` adds only the decoded correction to the bicubic tile (one extra VAE decode per tile). |
+| `resolution_mode` (optional) | `scale_factor` | `scale_factor`, `target_megapixels`, `target_longest_edge`, `target_shortest_edge`, `target_dimensions` | How the output size is chosen; see [Target resolution](#target-resolution). |
+| `target_megapixels` (optional) | 4.0 | 0.01–256 | `target_megapixels` mode: output pixel count in millions. |
+| `target_edge` (optional) | 2048 | 1–16384 | Edge modes: length of the longest or shortest side. |
+| `target_width`, `target_height` (optional) | 2048 | 1–16384 | `target_dimensions` mode: final canvas size. |
+| `fit_mode` (optional) | `pad` | `pad`, `crop`, `stretch` | `target_dimensions` mode: how another aspect ratio fills the canvas. |
+| `oversized_input_policy` (optional) | `downsample` | `downsample`, `downsample_restore`, `keep_original` | Target modes: inputs larger than the target. |
+| `at_target_policy` (optional) | `passthrough` | `passthrough`, `restore` | Target modes: inputs already at the target size. |
+| `large_upscale_policy` (optional) | `error` | `error`, `restore_then_resize` | Target modes: targets beyond the supported enlargement. |
 
-Output: `IMAGE`.
+Output: `IMAGE`. Settings that the selected `resolution_mode` does not use are
+ignored and not validated, so a `scale_factor` workflow is unaffected by the
+target settings.
 
 ## Output scale
 
@@ -238,9 +253,173 @@ This describes the default `calibrated` restoration mode. With
 `restoration_mode = direct_fractional`, `output_scale` instead sets the size
 the model restores at directly, with fewer model evaluations and without a
 final resize; see
-[Direct fractional restoration](#direct-fractional-restoration-experimental).
+[Direct fractional restoration](#direct-fractional-restoration). To give every
+image of a folder the same pixel count, edge length or canvas instead of the
+same scale, see [Target resolution](#target-resolution).
 
-## Direct fractional restoration (experimental)
+## Target resolution
+
+`output_scale` multiplies the input size, so a folder of differently sized
+photographs gives differently sized results. `resolution_mode` can instead
+derive the output size from each input, so one node setting normalises a whole
+folder without editing anything between images:
+
+| `resolution_mode` | Output |
+|---|---|
+| `scale_factor` (default) | `output_scale` × the input, exactly as before. The target settings are ignored. |
+| `target_megapixels` | About `target_megapixels` million pixels, aspect ratio kept. |
+| `target_longest_edge` | The longest side is exactly `target_edge`, aspect ratio kept. |
+| `target_shortest_edge` | The shortest side is exactly `target_edge`, aspect ratio kept. |
+| `target_dimensions` | Exactly `target_width` × `target_height`; `fit_mode` decides how another aspect ratio fills it. |
+
+In the target modes `output_scale` is ignored; the size is computed for every
+image from its own dimensions and nothing is kept between executions.
+
+**Equal megapixels are not equal dimensions.** `target_megapixels` and the
+edge modes keep each image's aspect ratio, so portrait, landscape and square
+inputs come out with different widths and heights for the same pixel budget or
+edge. Only `target_dimensions` gives every output the same width and height
+(for example to batch them later).
+
+### Geometry and rounding
+
+All sizes are whole pixels computed exactly (no floating point rounding of a
+multiplier), with halves rounded up, and each side is at least 1 pixel:
+
+- `target_megapixels`: the pixel count is `P = round_half_up(megapixels ×
+  10⁶)`; each side is `round_half_up(side × sqrt(P / (width × height)))`. The
+  result differs from `P` by at most about half a pixel row plus half a pixel
+  column.
+- Edge modes: the selected side is exactly `target_edge`; the other side is
+  `round_half_up(side × target_edge / selected side)`.
+- `target_dimensions`:
+  - `pad`: scaled uniformly to fit inside the canvas (one side matches the
+    canvas exactly), centred, and surrounded by a black border (transparent for
+    RGBA). Nothing is cut off; an odd border pixel goes to the right/bottom.
+  - `crop`: scaled uniformly to cover the canvas, centred, and the excess cut
+    off (**content is removed**). In `direct_fractional` mode only the visible
+    canvas is restored: the sampler maps the canvas directly into the source
+    region of the covering image, so no cropped-away pixels are restored. The
+    calibrated mode restores the whole image, resizes and crops.
+  - `stretch`: width and height scaled independently, which **distorts** the
+    image (faces, circles, text). It is never used unless selected. The direct
+    sampler treats both axes independently, but restoration at unequal scales
+    is uncalibrated. When one side grows and the other shrinks, the shrinking
+    side is first reduced with antialiased resampling so the restoration only
+    enlarges.
+
+Examples (`direct_fractional`, 2x family, overlap 0.25; tiles are transformer
+evaluations, compared with a calibrated 2x restoration of the same input):
+
+| Input | 4 MP | Longest edge 2048 | 2048×2048, `pad` (content) |
+|---|---|---|---|
+| 640×960 | 1633×2449, 6 tiles (6) | 1365×2048, 6 tiles | 1365×2048 on the canvas, 6 tiles |
+| 1024×1024 | 2000×2000, 9 tiles (9) | 2048×2048, 9 tiles (native 2x grid) | 2048×2048, 9 tiles |
+| 1920×1080 | 2667×1500, 8 tiles (15) | 2048×1152, 6 tiles | 2048×1152 on the canvas, 6 tiles |
+| 1361×1357 | 2003×1997, 9 tiles (16) | 2048×2042, 9 tiles | 2048×2042 on the canvas, 9 tiles |
+| 4576×4576 | 2000×2000, resize only, 0 tiles (144) | 2048×2048, resize only | 2048×2048, resize only |
+| 256×256 | 7.8x: see large enlargements | 8x | 8x |
+
+A target of exactly the calibration family's native size (for example
+1024×1024 → 2048×2048 with the 2x family) runs the native calibrated tile grid.
+A 4576×4576 input with `target_longest_edge = 5491` is restored at 5491×5491
+from 49 tiles, the same work as `output_scale = 1.2`.
+
+### Inputs larger than the target
+
+When the target is no larger than the input in either dimension (and smaller
+in at least one), `oversized_input_policy` applies:
+
+- `downsample` (default): antialiased bicubic reduction to the target (FP32,
+  clamped), plus the canvas operation. Neither the transformer nor the VAE is
+  loaded or run; the log reports 0 transformer evaluations.
+- `downsample_restore`: reduce first, then restore at that size (1x) with the
+  selected restoration mode, creativity, correction strength and
+  reconstruction. Only target-resolution tiles are restored: 4576×4576 at 4 MP
+  is reduced to 2000×2000 and restored from 9 tiles. In `crop` mode the image
+  is cropped to the canvas before restoration.
+- `keep_original`: return the input unchanged. The output then does **not**
+  meet the target; use this only when the target is meant as a minimum size.
+
+### Inputs already at the target
+
+When the computed size equals the input size exactly (compared as integers),
+`at_target_policy` applies:
+
+- `passthrough` (default): the input is returned unchanged: no model, no
+  resampling, no clamping and no dtype conversion. With `pad`/`crop` only the
+  canvas operation is applied (the content itself is not resampled).
+- `restore`: restored at 1x with the selected settings.
+
+### Large enlargements
+
+Direct restoration supports 1x–4x per side; the calibrated mode restores at its
+family's scale (2x or 4x). A target that needs more (for example 256×256 at 4
+MP needs 7.8125x) follows `large_upscale_policy`:
+
+- `error` (default): the node stops before any model work with a message
+  naming the input and target sizes, the required factor, the supported range
+  and the alternatives. The size is never clamped silently.
+- `restore_then_resize`: restore at the largest supported scale (direct: 4x;
+  calibrated: the family's scale), then enlarge the rest with ordinary bicubic
+  interpolation to the exact target. The last step is conventional
+  interpolation, not a second generative restoration; the log says so.
+
+Repeated restoration in several stages is not offered: each pass invents
+detail of its own, and the bounded single restoration above is predictable.
+
+### Restoration mode and calibration in target modes
+
+The target modes only choose the size. How that size is produced is still set
+by the other inputs, independently:
+
+- `restoration_mode = direct_fractional` restores directly at the computed size
+  (the intended mode for target resolutions: a 1.2x target costs a 1.2x
+  restoration). `calibrated` restores at the family's native scale and resizes
+  to the computed size, at native cost; it is never switched silently.
+- `upscale_factor` selects the calibration family (the timestep table);
+  `creativity`, `correction_strength` and `reconstruction` keep their meaning.
+  None of them is adjusted automatically from the computed scale.
+
+Suggested starting point for photographs: `direct_fractional`, 2x family,
+creativity 1, correction strength 1.0, latent reconstruction (workflow 10).
+
+### Folders and batches
+
+ComfyUI `IMAGE` tensors hold images of one size, so a folder of mixed sizes is
+processed one image per execution (or as a ComfyUI image list, which runs the
+node once per image). Either way each image gets its own plan; the loaded
+models are reused and no geometry or buffers are kept from the previous image.
+A batch of equally sized images is planned once and processed together.
+
+### Logging and statistics
+
+Each target-mode execution logs its request and plan, for example:
+
+```text
+Kandinsky ImageSR: target_megapixels=4; input 1361x1357 -> 2003x1997; 4.000 MP; effective scale 1.4717x horizontal, 1.4716x vertical; direct fractional restoration (2x calibration family, creativity 1, correction strength 1, latent reconstruction) 1361x1357 -> 2003x1997
+Kandinsky ImageSR: target_megapixels=4; input 4576x4576 -> 2000x2000; 4.000 MP; effective scale 0.4371x; oversized_input_policy=downsample: antialiased bicubic resize (no restoration, 0 transformer evaluations)
+```
+
+followed by the usual restoration line (tiles, grid, tile batch, accumulator)
+when a restoration runs. `runtime.upscale` returns statistics with the
+requested and final size, the restoration size, the conventional resampling
+steps, the plan branch, whether the models were bypassed, and the committed
+and submitted transformer tiles.
+
+### Memory
+
+Memory follows the planned geometry: tile count, blend buffer, output and the
+canvas assembly are sized for the restoration and canvas actually produced,
+never for a native 2x/4x intermediate. Reductions and resizes run in FP32 one
+image at a time on the device that holds the image, and are repeated in system
+memory if the GPU runs out; the reduced input is released as soon as the
+restoration has consumed it. Planning happens before any model work, and
+target sizes beyond 65536 pixels per side or about 1074 megapixels (for
+example a 1-pixel-high strip with a large megapixel target) are rejected
+before anything is allocated.
+
+## Direct fractional restoration
 
 `restoration_mode` selects how a size other than the native 2x/4x is produced:
 
@@ -286,8 +465,12 @@ transformer stays conditioned on the creativity timestep:
 - Values in between apply a proportionally smaller correction. This is a
   continuous, post-hoc scaling of one prediction, not a calibrated timestep.
 
-It applies in both modes; it was introduced to counter the over-correction
-observed in direct mode.
+It applies in both modes and is independent of the restoration geometry: it is
+never changed automatically from the output scale. The default, 1.0, is the
+starting point for restoring real photographs. Lower values stay closer to the
+bicubic input; the synthetic study below measured them as closer to a clean
+reference, which is a different objective from restoring a degraded
+photograph (see the interpretation after the study).
 
 ### Reconstruction
 
@@ -347,6 +530,13 @@ sampling buffers (input crop, row pass and tile in FP32); residual
 reconstruction adds one more tile.
 
 ### Evidence
+
+The study below measures **reconstruction fidelity**: clean references are
+degraded mildly and synthetically, restored, and compared pixel by pixel with
+the original. By construction it rewards staying close to that reference, so it
+favours weak corrections; it does not measure how useful a restoration is on
+real photographs with real degradations, where adding plausible detail is the
+point. Its results are kept as measurements, not as settings to prefer.
 
 All measurements below are CPU runs (bf16 weights, single-file checkpoint,
 FLUX.1 `ae.safetensors`); no GPU quality or speed qualification has been made
@@ -430,18 +620,20 @@ Observations:
 - Exact 2x control (one portrait, creativity 1): at strength 1.0 the
   experiment's direct result is pixel-identical to calibrated 2x restoration,
   as expected, since an exact 2x request uses the native tile grid.
-- All results above were generated with the current implementation; each run
-  directory carries a `manifest.json` (implementation digest, model and VAE
-  identity, precision, strengths).
+- Each result directory carries a `manifest.json` (implementation digest,
+  model and VAE identity, precision, strengths); results are only resumed under
+  an identical manifest.
 
-**Recommendation (provisional).** For direct restoration at about 1.2–1.5x,
-start with creativity 0–1 of the 2x family and `correction_strength` 0.5;
-near 1.0x use about 0.25; for text-heavy images try 0.5–0.75 and check small
-text. Consider `reconstruction = residual` for clean, uncompressed inputs.
-These values come from a small CPU study on one degradation model; they are
-not a calibration, and the widget default stays 1.0 so that existing
-workflows and calibrated restoration are unchanged. Use calibrated mode when
-you want the officially calibrated behaviour.
+**Interpretation.** On these mildly degraded synthetic inputs, full correction
+adds detail that is not in the reference and is penalised for it, and the
+pixel metrics prefer about 0.25–0.5. Visual evaluation of real photographs
+(not part of this study) found the opposite trade-off useful: strength 1.0
+gave the intended restoration, while 0.5 changed real photographs only
+slightly. Neither result establishes a universally optimal setting. The
+default stays 1.0, and the strength is never reduced automatically; lower it
+when the full correction changes faces, small text or textures more than
+wanted for a particular image. `reconstruction = residual` mainly helps clean,
+uncompressed inputs, where the VAE round trip itself is the largest loss.
 
 ### Earlier experiment (full strength only)
 
@@ -537,12 +729,15 @@ very large overlaps only multiply the work.
 - Progress is reported per tile and the node checks for cancellation between
   stages.
 
-No performance figures on consumer or workstation GPUs have been measured for
-this package yet. For orientation only, the official repository reports median
+No matched performance benchmark on consumer or workstation GPUs has been
+made for this package yet (one unmatched observation is listed under
+[Known limitations](#known-limitations)). For orientation only, the official repository reports median
 times on an NVIDIA H100 80 GB (bf16, tile batch 1): 1024²→2048² 2.78 s,
 1024²→4096² 7.80 s, 2048²→8192² 37.5 s. `scripts/benchmark.py` measures load
 time, warm latency, per-stage time, tile throughput and peak memory on your own
-hardware. It reports PyTorch allocator peaks and device-wide memory in use
+hardware; `--targets` (for example `megapixels=4 longest_edge=5491`) runs the
+target-resolution modes through the same measurement. It reports PyTorch
+allocator peaks and device-wide memory in use
 (sampled from the driver, including allocations outside PyTorch's allocator,
 such as those of dynamic VRAM) separately; compare standard and dynamic model
 patchers with the device-wide figures.
@@ -593,16 +788,25 @@ In `example_workflows/` (drag into ComfyUI):
   resize, next to a plain bicubic 1.2x enlargement and the original. The
   built-in resize avoids repeating the restoration; it is close to, but not
   bit-identical with, what `output_scale` produces.
-- `08_Direct_Fractional_Restoration.json` – experimental direct 1.2x
-  restoration with the 2x family, creativity 1 and correction strength 0.5
-  (the provisional starting point from the CPU study).
+- `08_Direct_Fractional_Restoration.json` – direct 1.2x restoration with the
+  2x family, creativity 1 and the full correction (strength 1.0).
 - `09_Direct_Fractional_Comparison.json` – the original, a bicubic 1.2x
   enlargement, calibrated 2x restoration resized to 1.2x, and direct 1.2x
   restoration at correction strength 1.0 and 0.5 (creativity 1), each saved
   with mode, scale, family, creativity and strength in the file name. Each
   restoration runs separately.
+- `10_Target_Resolution.json` – the folder setting: `target_megapixels` 4.0
+  (an example value), direct restoration with the 2x family, creativity 1,
+  strength 1.0, latent reconstruction; oversized inputs are downsampled,
+  inputs at the target pass through, and targets beyond 4x restore at 4x and
+  enlarge the rest bicubically. Works unchanged for any input size; replace
+  Load Image with a folder loader that feeds one image (or an image list) per
+  run.
+- `11_Target_Dimensions.json` – the same with an exact 2048×2048 canvas
+  (`target_dimensions`, `fit_mode = pad`), so every output has the same width
+  and height.
 
-Workflows 01–04 and 06–09 use the single-file checkpoint with
+Workflows 01–04 and 06–11 use the single-file checkpoint with
 `ae.safetensors` from Load VAE.
 
 ## Testing and reference qualification
@@ -634,7 +838,18 @@ as skipped). The suite includes:
   batches, tiny images), bit-identical native results when no resize applies,
   out-of-memory fallback without repeating the restoration, cancellation and
   memory budgeting;
-- geometry of the direct fractional research prototype.
+- direct fractional restoration: tile counts, the global sample mapping,
+  crop-only reads, bitwise-identical overlaps, region (crop window) and
+  anisotropic plans against one global bicubic resize, correction strength,
+  residual reconstruction, out-of-memory retries and cancellation;
+- target resolution: exact geometry and rounding bounds for every mode and fit
+  (portrait, landscape, square, odd, thin and tiny inputs, rounding
+  boundaries, invalid values), every policy branch, model bypass without any
+  model loading, equality with an explicit scale of the same size, a sequence
+  of differently sized images through one configuration, an image list through
+  `PromptExecutor`, RGBA, cancellation, memory budgeting and release of
+  intermediates after failures, and the research script's resume and exact-2x
+  control.
 
 `scripts/verify_reference.py` compares this implementation with the official
 pipeline on the real checkpoint, stage by stage (encoded latents, transformer
@@ -711,8 +926,20 @@ configured and are not qualified.
 - **"output_scale must not exceed 4.0"** in direct mode: direct restoration
   supports 1.0–4.0.
 - **Direct restoration looks over-sharpened, or small text changes**: lower
-  `correction_strength` (0.5 is a reasonable start at 1.2–1.5x) or
-  `creativity`, or use the calibrated mode.
+  `correction_strength` or `creativity` for that image, or use the calibrated
+  mode.
+- **"... needs ... enlargement ...; ... restores at most 4x"**: the target is
+  more than 4x the input (2x/4x in calibrated mode). Set `large_upscale_policy`
+  to `restore_then_resize`, choose a smaller target, or use a larger input.
+- **"... beyond the supported maximum"**: the computed target exceeds 65536
+  pixels per side or about 1074 megapixels, typically a very thin image with a
+  large megapixel or shortest-edge target.
+- **Target outputs have different sizes**: `target_megapixels` and the edge
+  modes keep each image's aspect ratio. Use `target_dimensions` for one fixed
+  canvas size.
+- **An image was returned at its original size in a target mode**:
+  `oversized_input_policy = keep_original` keeps inputs larger than the target
+  unchanged; use `downsample`.
 - **Visible change of faces or text**: lower `creativity`.
 
 ## Known limitations
@@ -721,10 +948,18 @@ configured and are not qualified.
   timesteps are not baked into the checkpoint. In the default calibrated mode
   other output sizes come from resizing a native restoration and cost a full
   native restoration.
-- Direct fractional restoration is uncalibrated: its timesteps and the
-  recommended correction strengths come from a small CPU study with one
-  degradation model (bicubic reduction plus JPEG), not from training or an
-  official calibration. Its speed has not been measured on a GPU.
+- Direct fractional restoration is uncalibrated: the model is conditioned on
+  timesteps calibrated for 2x/4x, and the only systematic quality study is a
+  small CPU study with one synthetic degradation model (bicubic reduction plus
+  JPEG). On one workstation GPU, a 4576×4576 input at 1.2x took about 30 s end
+  to end in direct mode (49 tiles), against roughly 80–100 s for calibrated 2x
+  restoration resized to 1.2x (144 tiles); these were separate runs, not a
+  matched benchmark.
+- Target resolution: `stretch` and the mixed reduce-then-enlarge plan restore
+  at unequal horizontal and vertical scales, which is uncalibrated; `crop` in
+  calibrated mode restores the whole image before cropping; multi-stage
+  restoration for targets beyond 4x is not offered (the excess is bicubic). The
+  new target-mode paths have been tested on CPU only.
 - Quantized (FP8/INT8) and FP16 execution and `torch.compile` are not
   implemented.
 - The transformer is managed by ComfyUI's standard `ModelPatcher`, also when
@@ -736,10 +971,11 @@ configured and are not qualified.
   supported.
 - Combined single-file checkpoints with a bundled VAE (`transformer.`/`vae.`
   tensor prefixes) are not supported; use the transformer-only file.
-- Visual quality has been evaluated only on a small set of photographs and a
-  synthetic text chart, on CPU; GPU performance has not been measured by this
-  project. Use `04_Qualification_Grid.json`, `09_Direct_Fractional_Comparison.json`
-  and `scripts/benchmark.py` on your own data and hardware.
+- Systematic quality measurements cover only a small set of photographs and a
+  synthetic text chart, on CPU, and no matched GPU benchmark has been made by
+  this project. Use `04_Qualification_Grid.json`,
+  `09_Direct_Fractional_Comparison.json` and `scripts/benchmark.py` on your own
+  data and hardware.
 
 ## Attribution and licenses
 

@@ -418,7 +418,7 @@ def describe_plan(plan: ResolutionPlan, restoration: str) -> str:
         f"{plan.output_size[0] * plan.output_size[1] / 1e6:.3f} MP",
     ]
     if plan.branch != "keep_original":
-        uniform = abs(sx - sy) < 5e-4
+        uniform = f"{sx:.4f}" == f"{sy:.4f}"
         scale = f"{sx:.4f}x" if uniform else f"{sx:.4f}x horizontal, {sy:.4f}x vertical"
         parts.append(f"effective scale {scale}")
     if g.fit == "pad" and g.content_size != g.canvas_size:

@@ -333,3 +333,47 @@ def test_pipeline_options_default_to_the_official_update():
     opts = _opts(1)
     assert opts.correction_strength == 1.0 and opts.residual is False
     assert math.isclose(pl.RunOptions(0.15, 5, 1, torch.device("cpu")).correction_strength, 1.0)
+
+
+# ----------------------------------------------------------------------------- region and anisotropic plans
+
+
+@pytest.mark.parametrize(
+    "h,w,virtual,offset,out",
+    [
+        (150, 170, (180, 300), (0, 65), (180, 170)),  # crop window of a wider cover image
+        (120, 90, (300, 225), (37, 0), (225, 225)),
+        (60, 200, (130, 433), (0, 151), (130, 130)),
+    ],
+)
+def test_region_plan_restores_exactly_the_window_of_the_full_restoration(h, w, virtual, offset, out):
+    images = _images(1, h, w)
+    grid = plan_grid(h, w, out, 2, TILE, 0.25, virtual, offset)
+    full = plan_grid(h, w, virtual, 2, TILE, 0.25)
+    assert isinstance(grid, DirectGrid) and (grid.out_height, grid.out_width) == out
+    assert grid.num_tiles <= full.num_tiles
+    # same input coordinates as the full image, tiles placed on the window only
+    for axis, start in ((0, offset[0]), (1, offset[1])):
+        n = out[axis]
+        assert torch.equal(grid.source_coordinates(0, n, axis), full.source_coordinates(start, n, axis))
+    region, stats = _run(IdentityBackend(), images, grid)
+    assert region.shape[1:3] == out and stats.tiles == grid.num_tiles
+    window = _global_bicubic(images, virtual)[:, offset[0] : offset[0] + out[0], offset[1] : offset[1] + out[1]]
+    torch.testing.assert_close(region, window, rtol=0, atol=1e-5)
+
+
+def test_region_plans_are_validated():
+    with pytest.raises(ValueError, match="inside the virtual output"):
+        DirectGrid(100, 100, 120, 120, 0.25, tile_size=TILE, virtual_height=150, virtual_width=150, offset_top=31)
+    with pytest.raises(ValueError, match="at least as large"):
+        DirectGrid(100, 100, 50, 50, 0.25, tile_size=TILE, virtual_height=90, virtual_width=150)
+    # a trivial region is the plain plan (and the native grid at the family size)
+    assert plan_grid(50, 60, (100, 120), 2, TILE, 0.25, (100, 120), (0, 0)) == make_grid(50, 60, 2, TILE, 0.25)
+
+
+@pytest.mark.parametrize("h,w,out", [(150, 100, (300, 130)), (90, 200, (100, 500)), (64, 64, (64, 200))])
+def test_anisotropic_direct_restoration_samples_each_axis_independently(h, w, out):
+    images = _images(1, h, w)
+    grid = plan_grid(h, w, out, 2, TILE, 0.25)
+    restored, _ = _run(IdentityBackend(), images, grid)
+    torch.testing.assert_close(restored, _global_bicubic(images, out), rtol=0, atol=1e-5)
