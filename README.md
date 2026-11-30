@@ -289,7 +289,9 @@ multiplier), with halves rounded up, and each side is at least 1 pixel:
 - `target_megapixels`: the pixel count is `P = round_half_up(megapixels ×
   10⁶)`; each side is `round_half_up(side × sqrt(P / (width × height)))`. The
   result differs from `P` by at most about half a pixel row plus half a pixel
-  column.
+  column. Exception: when a side would round to 0 (extremely thin images, such
+  as 65536×1 at 0.01 MP) it is raised to 1 pixel, and the other side keeps its
+  exact value, so the pixel count exceeds the target (25600×1 there).
 - Edge modes: the selected side is exactly `target_edge`; the other side is
   `round_half_up(side × target_edge / selected side)`.
 - `target_dimensions`:
@@ -414,10 +416,17 @@ canvas assembly are sized for the restoration and canvas actually produced,
 never for a native 2x/4x intermediate. Reductions and resizes run in FP32 one
 image at a time on the device that holds the image, and are repeated in system
 memory if the GPU runs out; the reduced input is released as soon as the
-restoration has consumed it. Planning happens before any model work, and
-target sizes beyond 65536 pixels per side or about 1074 megapixels (for
-example a 1-pixel-high strip with a large megapixel target) are rejected
-before anything is allocated.
+restoration has consumed it. When the restored image already is the final RGB
+image (no alpha, resize, crop or padding) it is returned without another copy.
+Planning happens before any model work, and every buffer the plan creates --
+the target, a reduced input, the restoration output (including the calibrated
+mode's native 2x/4x intermediate) and any resized image -- is checked against
+65536 pixels per side and about 1074 megapixels before anything is allocated
+(for example, a 1-pixel-high strip with a large megapixel target, or a 16000²
+input restored at 1x in calibrated 4x mode, which would need a 64000² buffer).
+For RGBA inputs with `crop`, the alpha channel is resized to the whole covering
+image before the window is taken (the RGB restoration covers only the window),
+which costs one channel at the cover size.
 
 ## Direct fractional restoration
 

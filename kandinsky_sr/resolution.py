@@ -13,7 +13,9 @@ Resolution modes (``H x W`` input, all results at least 1 pixel):
     evaluated exactly (``round_half_up(sqrt(P * H / W))`` with integer square
     roots), so float noise cannot move a dimension. The product differs from
     ``P`` by at most ``(h + w) / 2 + 1/4`` pixels (rounding of each side by at
-    most half a pixel).
+    most half a pixel) -- unless a side's exact value is below one half and is
+    raised to the 1-pixel minimum (extremely thin inputs, e.g. 65536x1 at 0.01
+    MP gives 25600x1); the result then exceeds ``P``.
 ``target_longest_edge`` / ``target_shortest_edge``
     The longest (shortest) side is exactly ``target_edge``; the other side is
     ``round_half_up(side * target_edge / reference_side)``. Square inputs give
@@ -294,6 +296,42 @@ def large_upscale_message(
 
 
 def plan_resolution(
+    geometry: TargetGeometry,
+    *,
+    restoration_mode: str,
+    family: int,
+    oversized_input_policy: str = "downsample",
+    at_target_policy: str = "passthrough",
+    large_upscale_policy: str = "error",
+) -> ResolutionPlan:
+    """The execution plan for ``geometry``; only the policy that applies to it is validated.
+
+    Every buffer the plan materialises (reduced input, restoration output --
+    including a calibrated native intermediate --, resized image, canvas) is
+    checked against :data:`MAX_DIMENSION` and :data:`MAX_PIXELS` here, before any
+    model is resolved or memory allocated. A region plan's virtual size is not
+    materialised for RGB (only the window is restored) and is the already checked
+    content size.
+    """
+    plan = _plan(
+        geometry,
+        restoration_mode=restoration_mode,
+        family=family,
+        oversized_input_policy=oversized_input_policy,
+        at_target_policy=at_target_policy,
+        large_upscale_policy=large_upscale_policy,
+    )
+    text = f"{geometry.request} for a {describe_size(geometry.input_size)} input ({plan.branch})"
+    if plan.reduce_to is not None:
+        _check_size(plan.reduce_to, "reduced input", text)
+    if plan.restore is not None:
+        _check_size(plan.restore.output, "restoration size", text)
+    if plan.resize_to is not None:
+        _check_size(plan.resize_to, "resized image", text)
+    return plan
+
+
+def _plan(
     geometry: TargetGeometry,
     *,
     restoration_mode: str,

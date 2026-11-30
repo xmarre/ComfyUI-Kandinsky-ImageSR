@@ -1942,7 +1942,7 @@ def test_target_mode_cancellation_between_stages(env, monkeypatch):
 
     monkeypatch.undo()
     monkeypatch.setattr(runtime.TiledRestorer, "run", run_then_cancel)
-    monkeypatch.setattr(runtime, "_compose", lambda *a: composed.append(1))
+    monkeypatch.setattr(runtime, "assemble_output", lambda *a, **k: composed.append(1))
     try:
         with pytest.raises(mm.InterruptProcessingException):
             _target(env, _image(h=30, w=30), model, resolution_mode="target_longest_edge", target_edge=40)
@@ -1985,14 +1985,14 @@ def test_target_restoration_releases_its_output_and_reduced_input_after_failure(
         refs.append(weakref.ref(output))
         return output, stats
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise RuntimeError("assembly failed")
 
     monkeypatch.setattr(runtime.TiledRestorer, "run", run)
     monkeypatch.setattr(runtime, "_compose", fail)
     with pytest.raises(RuntimeError, match="assembly failed") as info:
         _target(
-            env, _image(h=300, w=300), model, resolution_mode="target_megapixels", target_megapixels=0.04,
+            env, _rgba(batch=1, h=300, w=300), model, resolution_mode="target_megapixels", target_megapixels=0.04,
             oversized_input_policy="downsample_restore",
         )  # fmt: skip
     del info
@@ -2029,3 +2029,44 @@ def test_target_restoration_budget_includes_the_canvas_for_device_resident_outpu
     canvas = 2 * 200 * 200 * 4 * 4
     alpha = 2 * 2 * 200 * 160 * 4
     assert requested == [max(per_tile, canvas + alpha) + runtime.output_buffer_bytes(2, grid)]
+
+
+def test_target_restoration_returns_the_restored_rgb_without_another_canvas(env, monkeypatch):
+    """RGB, exact restoration size, no resize/crop/pad: no canvas copy and no canvas memory reserved."""
+    runtime = env["module"]("runtime")
+    outputs, budgets = [], []
+    real_run = runtime.TiledRestorer.run
+    real_restoration = runtime._run_restoration
+
+    def run(self, images, opts):
+        output, stats = real_run(self, images, opts)
+        outputs.append(output)
+        return output, stats
+
+    def unused(*args, **kwargs):
+        raise AssertionError("no canvas may be composed")
+
+    monkeypatch.setattr(runtime.TiledRestorer, "run", run)
+    monkeypatch.setattr(
+        runtime, "_run_restoration", lambda *a, **k: budgets.append(k["post_bytes"]) or real_restoration(*a, **k)
+    )
+    monkeypatch.setattr(runtime, "_compose", unused)
+    out, stats = _target(env, _image(h=40, w=56), resolution_mode="target_longest_edge", target_edge=67)
+    assert out.shape[1:3] == (48, 67) and budgets == [0]
+    assert out.dtype == outputs[0].dtype and out.data_ptr() == outputs[0].data_ptr()  # the restored tensor itself
+
+
+@pytest.mark.parametrize("target", [dict(target_edge=67), dict(target_edge=56, at_target_policy="restore")])
+def test_restored_alpha_is_normalised_like_the_scale_factor_path(env, target):
+    """Out-of-range alpha is clamped on every restoration path; only passthrough keeps it unchanged."""
+    runtime = env["module"]("runtime")
+    model = _load(env)
+    image = _rgba(batch=1, h=40, w=56)
+    image[..., 3] = torch.linspace(-0.25, 1.25, 56)
+    scale = 1.2 if target["target_edge"] == 67 else 1.0
+    explicit, _ = runtime.upscale(model, image, 2, 1, output_scale=scale, restoration_mode="direct_fractional")
+    targeted, _ = _target(env, image, model, resolution_mode="target_longest_edge", **target)
+    assert torch.equal(explicit, targeted)
+    assert float(targeted[..., 3].min()) == 0.0 and float(targeted[..., 3].max()) == 1.0
+    kept, stats = _target(env, image, model, resolution_mode="target_longest_edge", target_edge=56)
+    assert stats.plan_branch == "passthrough" and kept is image

@@ -373,3 +373,29 @@ def test_describe_plan_mentions_the_branch_and_the_geometry():
     pad = resolve_target(960, 640, "target_dimensions", target_width=2048, target_height=2048, fit_mode="pad")
     text = describe_plan(plan(pad), "direct")
     assert "content 1365x2048" in text and "pad to 2048x2048" in text
+
+
+def test_materialised_stage_sizes_are_guarded_not_only_the_target():
+    """16000x16000 at 256 MP is at the target; calibrated 4x restoration at 1x would need a 64000x64000 buffer."""
+    g = mp(16000, 16000, 256.0)
+    assert g.relation == "at_target"
+    with pytest.raises(ResolutionError, match=r"restoration size of 64000x64000.*beyond the supported maximum"):
+        plan(g, mode="calibrated", family=4, at_target_policy="restore")
+    # the same request restored directly needs only the 16000x16000 target buffers
+    assert plan(g, at_target_policy="restore").restore.output == (16000, 16000)
+    # an oversized input reduced and restored the calibrated way: the 4x intermediate is checked too
+    big = mp(20000, 20000, 256.0)
+    with pytest.raises(ResolutionError, match="restoration size"):
+        plan(big, mode="calibrated", family=4, oversized_input_policy="downsample_restore")
+    # a 3x calibrated enlargement within the target limit (900 MP) needs a 40000x40000 native 4x buffer
+    target = resolve_target(10000, 10000, "target_longest_edge", target_edge=30000)
+    with pytest.raises(ResolutionError, match=r"restoration size of 40000x40000"):
+        plan(target, mode="calibrated", family=4)
+    assert plan(target).restore.output == (30000, 30000)  # direct: only the target
+
+
+def test_megapixel_bound_does_not_hold_when_a_side_is_raised_to_one_pixel():
+    """Documented exception: a side whose exact value rounds to 0 is raised to 1 pixel."""
+    g = resolve_target(1, 65536, "target_megapixels", target_megapixels=0.01)
+    assert g.content_size == (1, 25600)  # sqrt(10000 / 65536) = 0.39 -> 1, sqrt(10000 * 65536) = 25600
+    assert 25600 - 10_000 > (0.39 + 25600) / 2 + 0.25  # far outside the rounding bound

@@ -481,7 +481,8 @@ def _execute_plan(
         dtype = image.dtype if resize_to is None else out_dtype
 
         def assemble_bypass(source: torch.Tensor) -> torch.Tensor:
-            return _compose(source, alpha, geometry, resize_to, dtype, interrupt)
+            # passthrough keeps alpha as it is; a resize always resamples (and clamps) it
+            return _compose(source, alpha, geometry, resize_to, dtype, interrupt, normalize_alpha=False)
 
         def on_bypass_fallback() -> None:
             stats.assembly_fallback = True
@@ -494,6 +495,10 @@ def _execute_plan(
 
     vae = resolve_vae(model, vae)
     stage = plan.restore
+    # The restored RGB batch already is the final image: no alpha, resize, crop or
+    # padding. It is returned as it is (dtype conversion only), like the
+    # scale_factor path, instead of being copied into a new canvas.
+    direct_output = alpha is None and plan.resize_to is None and plan.crop_after is None and not plan.pad
     resampling = []
     source = rgb
     try:
@@ -516,7 +521,7 @@ def _execute_plan(
             source,
             grid,
             settings,
-            post_bytes=_target_post_bytes(batch, grid, plan, channels),
+            post_bytes=0 if direct_output else _target_post_bytes(batch, grid, plan, channels),
             scale_text=_direct_scale_text(grid),
             final_text=_after_restoration_text(plan),
         )
@@ -534,8 +539,14 @@ def _execute_plan(
             f"{kind} {describe_size(stats.restoration_size)} -> {describe_size(resize_to)} (antialiased bicubic)"
         )
 
+    if direct_output and tuple(output.shape[1:3]) != canvas:
+        raise RuntimeError(f"internal error: restored {tuple(output.shape[1:3])} for a {canvas} target")
+
     def assemble(native: torch.Tensor) -> torch.Tensor:
-        return _compose(native, alpha, geometry, resize_to, out_dtype, interrupt)
+        if direct_output:
+            return _finish_output(native, None, grid, out_dtype)
+        # restored images get the alpha treatment of the scale_factor path: resampled and clamped
+        return _compose(native, alpha, geometry, resize_to, out_dtype, interrupt, normalize_alpha=True)
 
     def on_fallback() -> None:
         stats.assembly_fallback = True
@@ -664,12 +675,17 @@ def _compose(
     resize_to: tuple[int, int] | None,
     dtype: torch.dtype,
     interrupt,
+    normalize_alpha: bool,
 ) -> torch.Tensor:
     """The final canvas from an RGB batch: optional resize, then crop or pad, then alpha.
 
     Works on ``rgb``'s device (so an out-of-memory retry in system memory does no
-    accelerator work). Alpha is resized from the original to the content size and
-    cropped or padded like the image; the padding border is zero (transparent).
+    accelerator work). Alpha is resized bilinearly from the original to the
+    content size and clamped to [0, 1] (as on the scale_factor path), then cropped
+    or padded like the image; the padding border is zero (transparent). Without
+    ``normalize_alpha`` (passthrough) alpha of the content size is copied unchanged.
+    For ``crop``, alpha is resized to the whole content (cover) size before the
+    window is taken.
     """
     device = rgb.device
     canvas_h, canvas_w = geometry.canvas_size
@@ -684,7 +700,7 @@ def _compose(
         del image
     if alpha is not None:
         source = alpha.to(device)
-        if tuple(source.shape[1:3]) != geometry.content_size:
+        if normalize_alpha or tuple(source.shape[1:3]) != geometry.content_size:
             source = _resize_alpha(source, geometry.content_size)
         for index in range(rgb.shape[0]):
             _place(canvas[index, ..., 3:], source[index], geometry)
