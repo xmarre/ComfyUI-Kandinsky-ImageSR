@@ -1966,7 +1966,8 @@ def test_resize_only_out_of_memory_in_system_memory_raises_the_assembly_error(en
         raise torch.cuda.OutOfMemoryError("out of memory")
 
     monkeypatch.setattr(runtime, "resize_rgb", fail)
-    with pytest.raises(runtime.OutputAssemblyError, match=r"not enough system memory to assemble the 40x40 output"):
+    message = r"not enough system memory to assemble the output \(1 image\(s\) of 40x40\)"
+    with pytest.raises(runtime.OutputAssemblyError, match=message):
         _target(env, _image(h=90, w=90), model, resolution_mode="target_longest_edge", target_edge=40)
 
 

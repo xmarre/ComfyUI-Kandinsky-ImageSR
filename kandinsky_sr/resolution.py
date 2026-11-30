@@ -123,7 +123,7 @@ def _sqrt_round_half_up(value: Fraction) -> int:
 def _positive_int(name: str, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ResolutionError(f"{name} must be a number, got {type(value).__name__} {value!r}")
-    if not math.isfinite(float(value)) or float(value) != int(value):
+    if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
         raise ResolutionError(f"{name} must be a whole number of pixels, got {value!r}")
     number = int(value)
     if number < 1:
@@ -137,7 +137,10 @@ def target_pixels(megapixels: object) -> int:
     """``round_half_up(megapixels * 10**6)`` as an integer pixel count, validated."""
     if isinstance(megapixels, bool) or not isinstance(megapixels, (int, float)):
         raise ResolutionError(f"target_megapixels must be a number, got {type(megapixels).__name__} {megapixels!r}")
-    value = float(megapixels)
+    try:
+        value = float(megapixels)
+    except OverflowError as error:
+        raise ResolutionError(f"target_megapixels must not exceed {MAX_PIXELS / 1e6:g}, got {megapixels!r}") from error
     if not math.isfinite(value) or value <= 0:
         raise ResolutionError(f"target_megapixels must be a positive finite number, got {megapixels!r}")
     if value * 1e6 > MAX_PIXELS:
@@ -278,13 +281,15 @@ def _crop_window(geometry: TargetGeometry) -> tuple[int, int, int, int] | None:
     return (*geometry.offset, *geometry.canvas_size)
 
 
-def large_upscale_message(geometry: TargetGeometry, source: tuple[int, int], limit: int, mode_text: str) -> str:
+def large_upscale_message(
+    geometry: TargetGeometry, source: tuple[int, int], limit: int, mode_text: str, extra: str = ""
+) -> str:
     (sh, sw), (ch, cw) = source, geometry.content_size
     return (
         f"Kandinsky ImageSR: {geometry.request} needs {sw}x{sh} -> {cw}x{ch}, a {max(ch / sh, cw / sw):.4g}x "
         f"enlargement (input {geometry.input_size[1]}x{geometry.input_size[0]}); {mode_text} restores at most "
         f"{limit}x. Set large_upscale_policy to 'restore_then_resize' (restore at {limit}x, then enlarge the rest "
-        "with ordinary bicubic interpolation), choose a smaller target, or use a larger input."
+        f"with ordinary bicubic interpolation){extra}, choose a smaller target, or use a larger input."
     )
 
 
@@ -361,7 +366,10 @@ def plan_resolution(
     if exceeds:
         _check_policy("large_upscale_policy", large_upscale_policy, LARGE_UPSCALE_POLICIES)
         if large_upscale_policy == "error":
-            raise ResolutionError(large_upscale_message(geometry, source, limit, mode_text))
+            extra = ""
+            if not direct and family < 4:
+                extra = ", select the 4x calibration family or direct_fractional restoration"
+            raise ResolutionError(large_upscale_message(geometry, source, limit, mode_text, extra))
         if direct:
             bounded = (min(content[0], limit * source[0]), min(content[1], limit * source[1]))
             stage = RestoreStage(source, bounded, bounded)

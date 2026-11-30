@@ -466,7 +466,7 @@ def _execute_plan(
     alpha = image[..., 3:4] if channels == 4 else None
     rgb = image[..., :3]
     out_dtype = mm.intermediate_dtype() if hasattr(mm, "intermediate_dtype") else torch.float32
-    description = f"assemble the {describe_size(canvas)} output"
+    description = "assemble the output"
 
     if plan.restore is None:
         stats = RunStats(
@@ -621,7 +621,7 @@ def _reduce_input(rgb: torch.Tensor, size: tuple[int, int], interrupt) -> torch.
         return out
 
     return assemble_output(
-        rgb, reduce, size, on_oom=mm.soft_empty_cache, description=f"reduce the input to {describe_size(size)}"
+        rgb, reduce, size, on_oom=mm.soft_empty_cache, description="reduce the input before restoration"
     )
 
 
@@ -894,7 +894,7 @@ def assemble_output(
     height, width = size
     if description is not None:
         raise OutputAssemblyError(
-            f"Kandinsky ImageSR: there is not enough system memory to {description} ({images} image(s), "
+            f"Kandinsky ImageSR: there is not enough system memory to {description} ({images} image(s) of "
             f"{width}x{height}). Free system memory, process fewer images at once, or choose a smaller target."
         ) from failure
     raise OutputAssemblyError(

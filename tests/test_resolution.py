@@ -192,6 +192,9 @@ def test_fit_keeps_the_aspect_ratio_and_the_canvas(h, w, canvas, fit):
         ("target_longest_edge", {"target_edge": 12.5}, "whole number"),
         ("target_longest_edge", {"target_edge": float("nan")}, "whole number"),
         ("target_longest_edge", {"target_edge": MAX_DIMENSION + 1}, "must not exceed"),
+        ("target_longest_edge", {"target_edge": 10**400}, "must not exceed"),
+        ("target_megapixels", {"target_megapixels": 10**400}, "must not exceed"),
+        ("target_longest_edge", {"target_edge": 2048.0}, None),
         ("target_dimensions", {"target_width": 0}, "target_width"),
         ("target_dimensions", {"target_height": None}, "target_height"),
         ("target_dimensions", {"fit_mode": "zoom"}, "fit_mode"),
@@ -200,6 +203,9 @@ def test_fit_keeps_the_aspect_ratio_and_the_canvas(h, w, canvas, fit):
     ],
 )
 def test_invalid_targets(mode, kwargs, message):
+    if message is None:  # a float holding a whole number is accepted
+        assert max(resolve_target(100, 80, mode, **kwargs).content_size) == 2048
+        return
     with pytest.raises(ResolutionError, match=message):
         resolve_target(100, 80, mode, **kwargs)
 
@@ -279,7 +285,7 @@ def test_large_upscale_policies():
     # calibrated: the family's scale is the limit
     cal = plan(mp(800, 800), mode="calibrated", family=2, large_upscale_policy="restore_then_resize")
     assert cal.restore.output == (1600, 1600) and cal.resize_to == (2000, 2000)
-    with pytest.raises(ResolutionError, match="at most 2x"):
+    with pytest.raises(ResolutionError, match="at most 2x.*select the 4x calibration family"):
         plan(mp(800, 800), mode="calibrated", family=2)
     assert plan(mp(800, 800), mode="calibrated", family=4).resize_to == (2000, 2000)
     with pytest.raises(ResolutionError, match="large_upscale_policy"):
