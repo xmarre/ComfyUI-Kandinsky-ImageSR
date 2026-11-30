@@ -622,7 +622,9 @@ Observations:
   as expected, since an exact 2x request uses the native tile grid.
 - Each result directory carries a `manifest.json` (implementation digest,
   model and VAE identity, precision, strengths); results are only resumed under
-  an identical manifest.
+  an identical manifest. Later additions (target resolution) do not change the
+  code paths the study uses: rerunning one configuration with the current
+  implementation reproduced all recorded values exactly.
 
 **Interpretation.** On these mildly degraded synthetic inputs, full correction
 adds detail that is not in the reference and is penalised for it, and the

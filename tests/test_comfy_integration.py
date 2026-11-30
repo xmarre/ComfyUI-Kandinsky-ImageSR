@@ -1639,7 +1639,9 @@ def test_restoration_settings_are_passed_through_unchanged(env, monkeypatch):
         resolution_mode="target_shortest_edge", target_edge=50,
     )  # fmt: skip
     [o] = options
-    assert o.timestep == 0.29 and o.correction_strength == 0.4 and o.residual  # 4x family, creativity 3
+    config = env["module"]("config")
+    assert o.timestep == config.CREATIVITY_TIMESTEPS[4][3] == 0.2255  # 4x family, creativity 3
+    assert o.correction_strength == 0.4 and o.residual
 
 
 def test_folder_sequence_with_one_configuration(env, monkeypatch):
