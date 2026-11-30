@@ -22,6 +22,13 @@ Geometry (output pixels):
 
 When the requested size is exactly the calibration family's native size the
 native :class:`~.tiling.TileGrid` is used instead (see :func:`plan_grid`).
+
+A *region* plan restores only a window of a larger virtual output: output pixel
+``o`` of the window at ``offset`` is virtual pixel ``o + offset``, mapped to the
+input coordinate ``(o + offset + 0.5) * in / virtual - 0.5``. The samples are
+those of the full virtual image (fill-with-crop restores only the visible
+canvas); the tiles are placed on the window. The two axes are independent, so
+the horizontal and vertical scales may differ.
 """
 
 from __future__ import annotations
@@ -45,6 +52,8 @@ class DirectGrid:
 
     Exposes the attributes :class:`~.pipeline.TiledRestorer` reads from a native
     grid; ``factor`` is 1 because ``tops``/``lefts`` are already output offsets.
+    ``virtual_height``/``virtual_width`` (0 = the output size) and the offsets
+    select a window of a larger virtual output (see the module docstring).
     """
 
     height: int
@@ -54,10 +63,26 @@ class DirectGrid:
     overlap: float
     tile_size: int = 1024
     factor: int = 1
+    virtual_height: int = 0
+    virtual_width: int = 0
+    offset_top: int = 0
+    offset_left: int = 0
 
     def __post_init__(self) -> None:
-        if min(self.height, self.width) < 1 or self.out_height < self.height or self.out_width < self.width:
+        if not self.virtual_height:
+            object.__setattr__(self, "virtual_height", self.out_height)
+        if not self.virtual_width:
+            object.__setattr__(self, "virtual_width", self.out_width)
+        if min(self.height, self.width, self.out_height, self.out_width) < 1 or (
+            self.virtual_height < self.height or self.virtual_width < self.width
+        ):
             raise ValueError("direct restoration needs a non-empty input and an output at least as large")
+        if (
+            min(self.offset_top, self.offset_left) < 0
+            or self.offset_top + self.out_height > self.virtual_height
+            or self.offset_left + self.out_width > self.virtual_width
+        ):
+            raise ValueError("the restored window must lie inside the virtual output")
         validate_overlap(self.overlap)
 
     @property
@@ -126,22 +151,51 @@ class DirectGrid:
 
         ``axis`` 0 = rows, 1 = columns.
         """
-        in_length, out_length = (self.height, self.out_height) if axis == 0 else (self.width, self.out_width)
-        o = torch.arange(start, start + length, dtype=torch.float64)
+        if axis == 0:
+            in_length, out_length, offset = self.height, self.virtual_height, self.offset_top
+        else:
+            in_length, out_length, offset = self.width, self.virtual_width, self.offset_left
+        o = torch.arange(start + offset, start + offset + length, dtype=torch.float64)
         return (o + 0.5) * (in_length / out_length) - 0.5
 
     def sample_bytes(self) -> int:
         """Per-tile sampling buffers (FP32), upper bound: source crop, row pass, tile and gathered operands."""
-        crop_h = min(self.height, math.ceil(self.tile_size * self.height / self.out_height) + 5)
-        crop_w = min(self.width, math.ceil(self.tile_size * self.width / self.out_width) + 5)
+        crop_h = min(self.height, math.ceil(self.tile_size * self.height / self.virtual_height) + 5)
+        crop_w = min(self.width, math.ceil(self.tile_size * self.width / self.virtual_width) + 5)
         return 4 * 3 * (crop_h * crop_w + 2 * self.tile_size * crop_w + 2 * self.tile_size * self.tile_size)
 
 
-def plan_grid(height: int, width: int, out_size: tuple[int, int], family: int, tile_size: int, overlap: float):
-    """The native grid when ``out_size`` is exactly ``family`` x the input, otherwise a :class:`DirectGrid`."""
-    if out_size == (height * family, width * family):
+def plan_grid(
+    height: int,
+    width: int,
+    out_size: tuple[int, int],
+    family: int,
+    tile_size: int,
+    overlap: float,
+    virtual_size: tuple[int, int] | None = None,
+    offset: tuple[int, int] = (0, 0),
+):
+    """The native grid when ``out_size`` is exactly ``family`` x the input, otherwise a :class:`DirectGrid`.
+
+    ``virtual_size``/``offset`` request a region plan (a window of a larger virtual
+    output); it never uses the native grid.
+    """
+    region = virtual_size is not None and (tuple(virtual_size) != tuple(out_size) or tuple(offset) != (0, 0))
+    if not region and tuple(out_size) == (height * family, width * family):
         return make_grid(height, width, family, tile_size, overlap)
-    grid = DirectGrid(height, width, out_size[0], out_size[1], validate_overlap(overlap), tile_size=tile_size)
+    virtual = tuple(virtual_size) if region else (0, 0)
+    grid = DirectGrid(
+        height,
+        width,
+        out_size[0],
+        out_size[1],
+        validate_overlap(overlap),
+        tile_size=tile_size,
+        virtual_height=virtual[0],
+        virtual_width=virtual[1],
+        offset_top=offset[0] if region else 0,
+        offset_left=offset[1] if region else 0,
+    )
     grid.check_coverage()
     return grid
 

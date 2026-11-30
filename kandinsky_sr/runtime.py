@@ -28,6 +28,14 @@ from .memory import (
 from .model import KandinskyImageSRTransformer, build_rope, comfy_attention, comfy_operations
 from .pipeline import RunOptions, RunStats, TiledRestorer
 from .resize import MAX_OUTPUT_SCALE, resize_rgb, target_size, validate_output_scale
+from .resolution import (
+    RESOLUTION_MODES,
+    ResolutionPlan,
+    describe_plan,
+    describe_size,
+    plan_resolution,
+    resolve_target,
+)
 from .tiling import make_grid
 from .vae import ImageSRVAE, validate_imagesr_vae
 
@@ -259,6 +267,15 @@ def upscale(
     restoration_mode: str = "calibrated",
     correction_strength: float = 1.0,
     reconstruction: str = "latent",
+    resolution_mode: str = "scale_factor",
+    target_megapixels: float = 4.0,
+    target_edge: int = 2048,
+    target_width: int = 2048,
+    target_height: int = 2048,
+    fit_mode: str = "pad",
+    oversized_input_policy: str = "downsample",
+    at_target_policy: str = "passthrough",
+    large_upscale_policy: str = "error",
 ) -> tuple[torch.Tensor, RunStats]:
     """Super-resolve a ComfyUI IMAGE batch. ``tile_batch_size=0`` selects automatically.
 
@@ -279,9 +296,16 @@ def upscale(
     trip only). ``reconstruction="residual"`` returns ``tile + decode(z_sr) -
     decode(z_lq)`` (an extra VAE decode per tile) instead of ``decode(z_sr)``; with
     strength 0 that is the sampled input itself, returned without VAE work.
+
+    ``resolution_mode`` other than ``"scale_factor"`` derives the output size from
+    the input instead of ``output_scale`` (which is then ignored), using only the
+    settings of the selected mode and the policy that applies to the input (see
+    :mod:`.resolution`): ``target_megapixels``, ``target_longest_edge``,
+    ``target_shortest_edge`` (``target_edge``) or ``target_dimensions``
+    (``target_width``, ``target_height``, ``fit_mode``), with
+    ``oversized_input_policy``, ``at_target_policy`` and ``large_upscale_policy``.
     """
     import comfy.model_management as mm
-    import comfy.utils
 
     validate_image(image)
     timestep = cfg.resolve_timestep(upscale_factor, creativity)
@@ -292,11 +316,48 @@ def upscale(
         raise ValueError(f"reconstruction must be one of {RECONSTRUCTIONS}, got {reconstruction!r}")
     strength = validate_correction_strength(correction_strength)
     direct = restoration_mode == "direct_fractional"
-    scale = validate_output_scale(output_scale, upscale_factor, MAX_OUTPUT_SCALE if direct else None)
+    if resolution_mode not in RESOLUTION_MODES:
+        raise ValueError(f"resolution_mode must be one of {RESOLUTION_MODES}, got {resolution_mode!r}")
+    targeted = resolution_mode != "scale_factor"
+    if not targeted:
+        scale = validate_output_scale(output_scale, upscale_factor, MAX_OUTPUT_SCALE if direct else None)
     if isinstance(tile_batch_size, bool) or not isinstance(tile_batch_size, int) or tile_batch_size < 0:
         raise ValueError(f"tile_batch_size must be 0 (auto) or a positive integer, got {tile_batch_size!r}")
     if accumulation_device not in ACCUMULATION_MODES:
         raise ValueError(f"accumulation_device must be one of {ACCUMULATION_MODES}, got {accumulation_device!r}")
+    restoration = _Restoration(
+        direct=direct,
+        family=upscale_factor,
+        creativity=creativity,
+        timestep=timestep,
+        index=index,
+        strength=strength,
+        reconstruction=reconstruction,
+        overlap=overlap,
+        tile_batch_size=tile_batch_size,
+        accumulation_device=accumulation_device,
+    )
+    if targeted:
+        batch, height, width, _ = image.shape
+        geometry = resolve_target(
+            height,
+            width,
+            resolution_mode,
+            target_megapixels=target_megapixels,
+            target_edge=target_edge,
+            target_width=target_width,
+            target_height=target_height,
+            fit_mode=fit_mode,
+        )
+        plan = plan_resolution(
+            geometry,
+            restoration_mode=restoration_mode,
+            family=upscale_factor,
+            oversized_input_policy=oversized_input_policy,
+            at_target_policy=at_target_policy,
+            large_upscale_policy=large_upscale_policy,
+        )
+        return _execute_plan(model, image, vae, plan, restoration)
 
     batch, height, width, channels = image.shape
     alpha = image[..., 3:4] if channels == 4 else None
@@ -306,11 +367,356 @@ def upscale(
         grid = plan_grid(height, width, final_size, upscale_factor, model.config.tile_size, overlap)
     else:
         grid = make_grid(height, width, upscale_factor, model.config.tile_size, overlap)
-    total_tiles = batch * grid.num_tiles
     # Exactly the restored size (also when a fractional scale rounds to it): no resize at all.
     resize = final_size != (grid.out_height, grid.out_width)
 
     vae = resolve_vae(model, vae)
+    if resize:
+        final = f"final output {final_size[1]}x{final_size[0]} ({scale.normalize()}x, antialiased bicubic resize)"
+    else:
+        final = "no final resize"
+    output, stats = _run_restoration(
+        model,
+        vae,
+        rgb,
+        grid,
+        restoration,
+        post_bytes=resize_working_bytes(batch, grid, final_size, channels) if resize else 0,
+        scale_text=f"{scale.normalize()}x" if isinstance(grid, DirectGrid) else "",
+        final_text=final,
+    )
+    if resize:
+        stats.resampling.append(f"final resize to {describe_size(final_size)} (antialiased bicubic)")
+
+    out_dtype = mm.intermediate_dtype() if hasattr(mm, "intermediate_dtype") else torch.float32
+    stats.output_size = final_size
+    if resize:
+
+        def assemble(native: torch.Tensor) -> torch.Tensor:
+            return _finish_resized(native, alpha, final_size, out_dtype, mm.throw_exception_if_processing_interrupted)
+
+    else:
+
+        def assemble(native: torch.Tensor) -> torch.Tensor:
+            return _finish_output(native, alpha, grid, out_dtype)
+
+    def on_fallback() -> None:
+        stats.assembly_fallback = True
+        mm.soft_empty_cache()
+
+    try:
+        if resize:
+            mm.throw_exception_if_processing_interrupted()
+        final = assemble_output(output, assemble, final_size, on_oom=on_fallback)
+    except BaseException as error:
+        # The propagated traceback keeps this frame alive: release the native
+        # restoration here, and the locals of the finished assembly frames.
+        output = None
+        traceback.clear_frames(error.__traceback__)
+        raise
+    return final, stats
+
+
+@dataclass(frozen=True)
+class _Restoration:
+    """Validated restoration settings shared by every restoration stage."""
+
+    family: int
+    creativity: int
+    timestep: float
+    index: int
+    strength: float
+    reconstruction: str
+    overlap: float
+    tile_batch_size: int
+    accumulation_device: str
+    direct: bool = False
+
+
+def _restoration_text(settings: _Restoration) -> str:
+    mode = "direct fractional restoration" if settings.direct else "calibrated restoration"
+    return (
+        f"{mode} ({settings.family}x calibration family, creativity {settings.creativity}, correction strength "
+        f"{settings.strength:g}, {settings.reconstruction} reconstruction)"
+    )
+
+
+def _execute_plan(
+    model: KandinskySRModel, image: torch.Tensor, vae: object | None, plan: ResolutionPlan, settings: _Restoration
+) -> tuple[torch.Tensor, RunStats]:
+    """Run a target-resolution plan: bypass, conventional resize or one restoration stage, then the canvas.
+
+    Branches without a restoration load and run no model (the VAE is not even
+    resolved); a passthrough without a canvas operation returns ``image`` itself.
+    """
+    import comfy.model_management as mm
+
+    geometry = plan.geometry
+    interrupt = mm.throw_exception_if_processing_interrupted
+    logger.info("Kandinsky ImageSR: %s", describe_plan(plan, _restoration_text(settings)))
+    canvas = geometry.canvas_size
+    batch, height, width, channels = image.shape
+    if plan.branch == "keep_original" or (plan.branch == "passthrough" and plan.crop_after is None and not plan.pad):
+        stats = RunStats(
+            resolution_mode=geometry.mode, target_size=canvas, plan_branch=plan.branch, model_bypassed=True
+        )
+        stats.output_size = (height, width)
+        return image, stats
+
+    alpha = image[..., 3:4] if channels == 4 else None
+    rgb = image[..., :3]
+    out_dtype = mm.intermediate_dtype() if hasattr(mm, "intermediate_dtype") else torch.float32
+    description = f"assemble the {describe_size(canvas)} output"
+
+    if plan.restore is None:
+        stats = RunStats(
+            resolution_mode=geometry.mode, target_size=canvas, plan_branch=plan.branch, model_bypassed=True
+        )
+        resize_to = plan.reduce_to
+        if resize_to is not None:
+            stats.resampling.append(
+                f"resize {describe_size((height, width))} -> {describe_size(resize_to)} (antialiased bicubic)"
+            )
+        # passthrough keeps the input's values and dtype; a resize produces the usual output dtype
+        dtype = image.dtype if resize_to is None else out_dtype
+
+        def assemble_bypass(source: torch.Tensor) -> torch.Tensor:
+            return _compose(source, alpha, geometry, resize_to, dtype, interrupt)
+
+        def on_bypass_fallback() -> None:
+            stats.assembly_fallback = True
+            mm.soft_empty_cache()
+
+        interrupt()
+        final = assemble_output(rgb, assemble_bypass, canvas, on_oom=on_bypass_fallback, description=description)
+        stats.output_size = canvas
+        return final, stats
+
+    vae = resolve_vae(model, vae)
+    stage = plan.restore
+    resampling = []
+    source = rgb
+    try:
+        if plan.reduce_to is not None:
+            interrupt()
+            source = _reduce_input(rgb, plan.reduce_to, interrupt)
+            resampling.append(
+                f"reduce {describe_size((height, width))} -> {describe_size(plan.reduce_to)} (antialiased bicubic, "
+                "before restoration)"
+            )
+        if plan.crop_before is not None:
+            top, left, crop_h, crop_w = plan.crop_before
+            source = source[:, top : top + crop_h, left : left + crop_w]
+        if tuple(source.shape[1:3]) != stage.source:
+            raise RuntimeError(f"internal error: restoration input {tuple(source.shape[1:3])} != {stage.source}")
+        grid = _stage_grid(model, stage, settings)
+        output, stats = _run_restoration(
+            model,
+            vae,
+            source,
+            grid,
+            settings,
+            post_bytes=_target_post_bytes(batch, grid, plan, channels),
+            scale_text=_direct_scale_text(grid),
+            final_text=_after_restoration_text(plan),
+        )
+    except BaseException as error:
+        source = None  # the traceback keeps this frame alive: release the reduced input
+        traceback.clear_frames(error.__traceback__)
+        raise
+    source = None
+    stats.resolution_mode, stats.target_size, stats.plan_branch = geometry.mode, canvas, plan.branch
+    stats.resampling[:0] = resampling
+    resize_to = plan.resize_to
+    if resize_to is not None:
+        kind = "bicubic enlargement beyond the restoration range" if plan.branch == "restore_then_resize" else "resize"
+        stats.resampling.append(
+            f"{kind} {describe_size(stats.restoration_size)} -> {describe_size(resize_to)} (antialiased bicubic)"
+        )
+
+    def assemble(native: torch.Tensor) -> torch.Tensor:
+        return _compose(native, alpha, geometry, resize_to, out_dtype, interrupt)
+
+    def on_fallback() -> None:
+        stats.assembly_fallback = True
+        mm.soft_empty_cache()
+
+    try:
+        interrupt()
+        final = assemble_output(output, assemble, canvas, on_oom=on_fallback, description=description)
+    except BaseException as error:
+        output = None  # release the restoration (see upscale)
+        traceback.clear_frames(error.__traceback__)
+        raise
+    stats.output_size = canvas
+    return final, stats
+
+
+def _stage_grid(model: KandinskySRModel, stage, settings: _Restoration):
+    (height, width), tile = stage.source, model.config.tile_size
+    if settings.direct:
+        return plan_grid(
+            height, width, stage.output, settings.family, tile, settings.overlap, stage.virtual, stage.offset
+        )
+    if stage.output != (settings.family * height, settings.family * width):
+        raise RuntimeError(f"internal error: calibrated stage {stage} is not a native restoration")
+    return make_grid(height, width, settings.family, tile, settings.overlap)
+
+
+def _direct_scale_text(grid) -> str:
+    if not isinstance(grid, DirectGrid):
+        return ""
+    sy, sx = grid.virtual_height / grid.height, grid.virtual_width / grid.width
+    text = f"{sx:.4f}x" if abs(sx - sy) < 5e-4 else f"{sx:.4f}x horizontal, {sy:.4f}x vertical"
+    if (grid.virtual_height, grid.virtual_width) != (grid.out_height, grid.out_width):
+        text += (
+            f", {grid.out_width}x{grid.out_height} window at x={grid.offset_left}, y={grid.offset_top} of "
+            f"{grid.virtual_width}x{grid.virtual_height}"
+        )
+    return text
+
+
+def _after_restoration_text(plan: ResolutionPlan) -> str:
+    steps = []
+    if plan.resize_to is not None:
+        kind = "bicubic enlargement (not generative)" if plan.branch == "restore_then_resize" else "antialiased resize"
+        steps.append(f"{kind} to {describe_size(plan.resize_to)}")
+    if plan.crop_after is not None:
+        steps.append(f"crop to {describe_size(plan.geometry.canvas_size)}")
+    if plan.pad:
+        steps.append(f"pad to {describe_size(plan.geometry.canvas_size)}")
+    return "then " + ", ".join(steps) if steps else "no final resize"
+
+
+def _target_post_bytes(batch: int, grid, plan: ResolutionPlan, channels: int) -> int:
+    """Device memory of the canvas assembly beyond the restored output (FP32 bound).
+
+    The canvas batch, plus the larger of the per-image resize working set (NCHW
+    copy, separable intermediate, resized image) or the alpha batch (copy and
+    resized copy at the content size).
+    """
+    canvas_h, canvas_w = plan.geometry.canvas_size
+    content_h, content_w = plan.geometry.content_size
+    canvas = batch * canvas_h * canvas_w * channels * 4
+    per_image = 0
+    if plan.resize_to is not None:
+        rh, rw = plan.resize_to
+        per_image = 3 * 4 * (grid.out_height * grid.out_width + grid.out_height * rw + rh * rw)
+    alpha = 2 * batch * content_h * content_w * 4 if channels == 4 else 0
+    return canvas + max(per_image, alpha)
+
+
+def _reduce_input(rgb: torch.Tensor, size: tuple[int, int], interrupt) -> torch.Tensor:
+    """Antialiased bicubic reduction of the RGB batch to ``size`` (FP32), image by image.
+
+    Runs where the input lives; out of device memory, it is repeated in system memory.
+    """
+    import comfy.model_management as mm
+
+    def reduce(source: torch.Tensor) -> torch.Tensor:
+        out = torch.empty(source.shape[0], *size, 3, dtype=torch.float32, device=source.device)
+        for index in range(source.shape[0]):
+            interrupt()
+            out[index].copy_(resize_rgb(source[index : index + 1], size)[0])
+        return out
+
+    return assemble_output(
+        rgb, reduce, size, on_oom=mm.soft_empty_cache, description=f"reduce the input to {describe_size(size)}"
+    )
+
+
+def _resize_alpha(alpha: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+    """BHWC alpha resized bilinearly to ``size`` (antialiased when a side shrinks), clamped, FP32."""
+    reduce = size[0] < alpha.shape[1] or size[1] < alpha.shape[2]
+    source = alpha.movedim(-1, 1).to(torch.float32)
+    resized = F.interpolate(source, size=size, mode="bilinear", align_corners=False, antialias=reduce)
+    return resized.clamp_(0.0, 1.0).movedim(1, -1)
+
+
+def _place(dst: torch.Tensor, src: torch.Tensor, geometry) -> None:
+    """Copy the content-space image ``src`` ``(h, w, c)`` into the canvas image ``dst``.
+
+    ``src`` already of canvas size is copied; otherwise the crop window is taken
+    from it, or it is placed at the padding offset.
+    """
+    if src.shape[:2] == dst.shape[:2]:
+        dst.copy_(src)
+        return
+    top, left = geometry.offset
+    if geometry.fit == "crop":
+        window = src[top : top + dst.shape[0], left : left + dst.shape[1]]
+        if window.shape[:2] != dst.shape[:2]:
+            raise RuntimeError(f"internal error: crop window {tuple(window.shape)} for a {tuple(dst.shape)} canvas")
+        dst.copy_(window)
+    elif geometry.fit == "pad":
+        target = dst[top : top + src.shape[0], left : left + src.shape[1]]
+        if target.shape[:2] != src.shape[:2]:
+            raise RuntimeError(f"internal error: {tuple(src.shape)} content does not fit {tuple(dst.shape)}")
+        target.copy_(src)
+    else:
+        raise RuntimeError(f"internal error: {tuple(src.shape)} image for a {tuple(dst.shape)} canvas")
+
+
+def _compose(
+    rgb: torch.Tensor,
+    alpha: torch.Tensor | None,
+    geometry,
+    resize_to: tuple[int, int] | None,
+    dtype: torch.dtype,
+    interrupt,
+) -> torch.Tensor:
+    """The final canvas from an RGB batch: optional resize, then crop or pad, then alpha.
+
+    Works on ``rgb``'s device (so an out-of-memory retry in system memory does no
+    accelerator work). Alpha is resized from the original to the content size and
+    cropped or padded like the image; the padding border is zero (transparent).
+    """
+    device = rgb.device
+    canvas_h, canvas_w = geometry.canvas_size
+    channels = 3 if alpha is None else 4
+    pad = geometry.fit == "pad" and geometry.content_size != geometry.canvas_size
+    allocate = torch.zeros if pad else torch.empty
+    canvas = allocate(rgb.shape[0], canvas_h, canvas_w, channels, dtype=dtype, device=device)
+    for index in range(rgb.shape[0]):
+        interrupt()
+        image = rgb[index] if resize_to is None else resize_rgb(rgb[index : index + 1], resize_to)[0]
+        _place(canvas[index, ..., :3], image, geometry)
+        del image
+    if alpha is not None:
+        source = alpha.to(device)
+        if tuple(source.shape[1:3]) != geometry.content_size:
+            source = _resize_alpha(source, geometry.content_size)
+        for index in range(rgb.shape[0]):
+            _place(canvas[index, ..., 3:], source[index], geometry)
+        del source
+    return canvas
+
+
+def _run_restoration(
+    model: KandinskySRModel,
+    vae: object,
+    rgb: torch.Tensor,
+    grid,
+    settings: _Restoration,
+    *,
+    post_bytes: int,
+    scale_text: str,
+    final_text: str,
+) -> tuple[torch.Tensor, RunStats]:
+    """Restore the RGB batch ``rgb`` on ``grid``: the FP32 output on ComfyUI's intermediate device and the stats.
+
+    ``post_bytes`` is the device memory needed next to a device-resident output
+    after the restoration (final resize, canvas); ``scale_text`` describes a
+    direct restoration's scale and ``final_text`` what follows the restoration.
+    """
+    import comfy.model_management as mm
+    import comfy.utils
+
+    upscale_factor, creativity, timestep = settings.family, settings.creativity, settings.timestep
+    strength, reconstruction = settings.strength, settings.reconstruction
+    tile_batch_size, accumulation_device = settings.tile_batch_size, settings.accumulation_device
+    batch, height, width = rgb.shape[:3]
+    total_tiles = batch * grid.num_tiles
     estimate = estimate_tile_memory(model, vae)
     per_tile = estimate.per_tile
     if isinstance(grid, DirectGrid):
@@ -330,7 +736,7 @@ def upscale(
     output_bytes = output_buffer_bytes(batch, grid) if on_device else 0
     # The final resize runs after the tile working memory is released, next to the
     # native output: reserve whichever phase needs more.
-    resize_bytes = resize_working_bytes(batch, grid, final_size, channels) if on_device and resize else 0
+    resize_bytes = post_bytes if on_device else 0
 
     # Reserve working memory only for tiles that can actually run in one batch.
     requested = min(tile_batch_size, total_tiles) if tile_batch_size > 0 else 1
@@ -367,7 +773,7 @@ def upscale(
     )
     if isinstance(grid, DirectGrid):
         restoration = (
-            f"direct fractional restoration at {scale.normalize()}x (uncalibrated; {upscale_factor}x calibration "
+            f"direct fractional restoration at {scale_text} (uncalibrated; {upscale_factor}x calibration "
             f"family, creativity {creativity}, conditioning timestep {timestep}, {correction})"
         )
     else:
@@ -376,10 +782,6 @@ def upscale(
             + ("" if strength == 1.0 and reconstruction == "latent" else f", {correction}")
             + ")"
         )
-    if resize:
-        final = f"final output {final_size[1]}x{final_size[0]} ({scale.normalize()}x, antialiased bicubic resize)"
-    else:
-        final = "no final resize"
     logger.info(
         "Kandinsky ImageSR: %d image(s) %dx%d -> %dx%d %s, %s; "
         "%d tiles (%dx%d grid), tile batch %d (~%s per tile), accumulator %s on %s",
@@ -389,7 +791,7 @@ def upscale(
         grid.out_width,
         grid.out_height,
         restoration,
-        final,
+        final_text,
         total_tiles,
         grid.cols,
         grid.rows,
@@ -402,7 +804,7 @@ def upscale(
     pbar = comfy.utils.ProgressBar(total_tiles)
     options = RunOptions(
         timestep=timestep,
-        timestep_index=index,
+        timestep_index=settings.index,
         tile_batch_size=batch_size,
         accumulation_device=acc_device,
         output_device=intermediate,
@@ -419,34 +821,8 @@ def upscale(
             output, stats = restorer(_ComfyBackend(model, vae, rope), grid).run(rgb, options)
     finally:
         del rope
-
-    out_dtype = mm.intermediate_dtype() if hasattr(mm, "intermediate_dtype") else torch.float32
-    stats.output_size = final_size
-    if resize:
-
-        def assemble(native: torch.Tensor) -> torch.Tensor:
-            return _finish_resized(native, alpha, final_size, out_dtype, mm.throw_exception_if_processing_interrupted)
-
-    else:
-
-        def assemble(native: torch.Tensor) -> torch.Tensor:
-            return _finish_output(native, alpha, grid, out_dtype)
-
-    def on_fallback() -> None:
-        stats.assembly_fallback = True
-        mm.soft_empty_cache()
-
-    try:
-        if resize:
-            mm.throw_exception_if_processing_interrupted()
-        final = assemble_output(output, assemble, final_size, on_oom=on_fallback)
-    except BaseException as error:
-        # The propagated traceback keeps this frame alive: release the native
-        # restoration here, and the locals of the finished assembly frames.
-        output = None
-        traceback.clear_frames(error.__traceback__)
-        raise
-    return final, stats
+    stats.restoration_size = (grid.out_height, grid.out_width)
+    return output, stats
 
 
 def validate_correction_strength(value: object) -> float:
@@ -482,7 +858,9 @@ def _out_of_memory(error: BaseException) -> bool:
     return is_oom(error) or is_host_alloc_failure(error)
 
 
-def assemble_output(output: torch.Tensor, assemble, size: tuple[int, int], on_oom=None) -> torch.Tensor:
+def assemble_output(
+    output: torch.Tensor, assemble, size: tuple[int, int], on_oom=None, description: str | None = None
+) -> torch.Tensor:
     """``assemble(output)``; on out-of-memory on an accelerator, again in system memory.
 
     The native restoration is never rerun: only the assembly step (alpha, final
@@ -514,6 +892,11 @@ def assemble_output(output: torch.Tensor, assemble, size: tuple[int, int], on_oo
             failure = error
     output = None  # the exception below references this frame
     height, width = size
+    if description is not None:
+        raise OutputAssemblyError(
+            f"Kandinsky ImageSR: there is not enough system memory to {description} ({images} image(s), "
+            f"{width}x{height}). Free system memory, process fewer images at once, or choose a smaller target."
+        ) from failure
     raise OutputAssemblyError(
         f"Kandinsky ImageSR: the restoration finished, but there is not enough system memory to assemble the "
         f"{width}x{height} output of {images} image(s). Free system memory, process fewer images at once, "

@@ -93,6 +93,20 @@ class RunStats:
     #: Tiles submitted to the transformer, including batches that were discarded and
     #: retried after an out-of-memory error.
     transformer_tiles_submitted: int = 0
+    #: ``(height, width)`` the restoration produced (its tile plan's output; set by
+    #: the runtime); ``None`` when no restoration ran.
+    restoration_size: tuple[int, int] | None = None
+    #: Conventional (non-generative) resampling steps, in order, e.g.
+    #: ``"reduce to 2000x2000 (antialiased bicubic)"``.
+    resampling: list[str] = field(default_factory=list)
+    #: Resolution mode of the request (``"scale_factor"`` or a target mode).
+    resolution_mode: str = "scale_factor"
+    #: Requested final ``(height, width)`` of a target-resolution mode.
+    target_size: tuple[int, int] | None = None
+    #: Target-resolution plan outcome (:attr:`~.resolution.ResolutionPlan.branch`).
+    plan_branch: str | None = None
+    #: True when neither the transformer nor the VAE was loaded or run.
+    model_bypassed: bool = False
 
 
 class _Accumulator:

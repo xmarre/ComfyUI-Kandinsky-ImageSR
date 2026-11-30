@@ -10,6 +10,13 @@ from typing_extensions import override
 
 from .kandinsky_sr import config as cfg
 from .kandinsky_sr.loader import discover_bundles, is_single_file_checkpoint
+from .kandinsky_sr.resolution import (
+    AT_TARGET_POLICIES,
+    FIT_MODES,
+    LARGE_UPSCALE_POLICIES,
+    OVERSIZED_POLICIES,
+    RESOLUTION_MODES,
+)
 from .kandinsky_sr.runtime import (
     ACCUMULATION_MODES,
     RECONSTRUCTIONS,
@@ -36,6 +43,8 @@ KandinskySRModelInputType = io.Custom(f"{MODEL_TYPE},{LEGACY_MODEL_TYPE}")
 
 NO_MODEL = "(no Kandinsky ImageSR checkpoint found)"
 FACTOR_OPTIONS = {"2x": 2, "4x": 4}
+#: Largest target side offered by the widgets (ComfyUI's ``MAX_RESOLUTION``).
+MAX_TARGET_SIDE = 16384
 CATEGORY = "image/upscaling/Kandinsky ImageSR"
 
 
@@ -148,10 +157,12 @@ class KandinskyImageSRUpscale(io.ComfyNode):
             display_name="Kandinsky ImageSR Upscale",
             category=CATEGORY,
             description=(
-                "One-step generative super-resolution and restoration with Kandinsky ImageSR 2.0. The image is "
-                "restored at the native 2x or 4x scale in fixed 1024x1024 output tiles (one transformer evaluation "
-                "per tile) blended with boundary-aware Hann windows. By default the output is exactly input size "
-                "times the native scale; output_scale optionally resizes the finished restoration to another size."
+                "One-step generative super-resolution and restoration with Kandinsky ImageSR 2.0, in fixed "
+                "1024x1024 model tiles (one transformer evaluation per tile) blended with boundary-aware Hann "
+                "windows. The output size is a scale of the input (resolution_mode scale_factor: by default exactly "
+                "2x or 4x, or output_scale) or is derived from every input automatically (target megapixels, "
+                "longest or shortest edge, or exact dimensions). calibrated mode restores at the native 2x/4x scale "
+                "and resizes the result; direct_fractional restores directly at the output size."
             ),
             search_aliases=["kandinsky", "imagesr", "super resolution", "upscale", "restore"],
             inputs=[
@@ -161,11 +172,13 @@ class KandinskyImageSRUpscale(io.ComfyNode):
                     "upscale_factor",
                     options=list(FACTOR_OPTIONS),
                     default="2x",
-                    display_name="native restoration scale",
+                    display_name="native scale / calibration family",
                     tooltip=(
-                        "Scale at which the model restores the image: one of its two calibrated factors. It sets the "
-                        "tile geometry (512 px input tiles at 2x, 256 px at 4x, 1024 px output tiles), the cost, and "
-                        "the meaning of creativity. The output has this scale unless output_scale is set."
+                        "One of the model's two calibrated scales; it selects the calibrated timestep table, i.e. "
+                        "what each creativity value means. calibrated mode also restores at this scale (512 px input "
+                        "tiles at 2x, 256 px at 4x, 1024 px output tiles) and resizes afterwards. direct_fractional "
+                        "restores at the requested output size and uses this only for the timesteps. With "
+                        "resolution_mode scale_factor and output_scale 0, the output is this scale."
                     ),
                 ),
                 io.Int.Input(
@@ -229,6 +242,7 @@ class KandinskyImageSRUpscale(io.ComfyNode):
                     step=0.01,
                     optional=True,
                     tooltip=(
+                        "resolution_mode scale_factor only (ignored by the target modes). "
                         "Final size relative to the input. 0 = native restoration size. Otherwise 1.0 up to the "
                         "native restoration scale (e.g. 1.0 = restore without enlarging, 1.2 = 1.2x): the image is "
                         "restored at the native scale and the finished result is resized with antialiased bicubic "
@@ -244,10 +258,10 @@ class KandinskyImageSRUpscale(io.ComfyNode):
                     optional=True,
                     tooltip=(
                         "calibrated: restore at the native 2x/4x scale the model was calibrated for, then resize to "
-                        "output_scale (full native cost). direct_fractional (experimental, uncalibrated): restore "
-                        "directly at output_scale, so the number of model evaluations follows the requested size "
-                        "(e.g. 49 instead of 144 tiles for 4576 px at 1.2x); the native restoration scale only "
-                        "selects which calibrated timesteps are reused."
+                        "the requested size (full native cost). direct_fractional (uncalibrated): restore directly "
+                        "at the requested size, so the number of model evaluations follows the output size (e.g. 49 "
+                        "instead of 144 tiles for 4576 px at 1.2x); the calibration family only selects which "
+                        "calibrated timesteps are reused. Recommended for the target resolution modes."
                     ),
                 ),
                 io.Float.Input(
@@ -259,10 +273,10 @@ class KandinskyImageSRUpscale(io.ComfyNode):
                     optional=True,
                     tooltip=(
                         "Multiplier of the model's correction: z - strength * t * v. The model is still conditioned "
-                        "on the creativity timestep t; only the size of the applied update changes. 1.0 = the "
-                        "official full correction. 0 skips the transformer (VAE round trip only; with residual "
-                        "reconstruction the bicubic input is returned without any model work). Lower values are "
-                        "mainly useful with direct_fractional restoration."
+                        "on the creativity timestep t; only the size of the applied update changes. 1.0 (default) = "
+                        "the official full correction. Lower values apply less of the correction and stay closer to "
+                        "the bicubic input. 0 skips the transformer (VAE round trip only; with residual "
+                        "reconstruction the bicubic input is returned without any model work)."
                     ),
                 ),
                 io.Combo.Input(
@@ -275,6 +289,110 @@ class KandinskyImageSRUpscale(io.ComfyNode):
                         "the correction to the bicubic input, decode(z_sr) - decode(z_lq), which cancels the VAE's "
                         "own reconstruction loss (most useful for clean, uncompressed inputs); costs one extra VAE "
                         "decode per tile."
+                    ),
+                ),
+                io.Combo.Input(
+                    "resolution_mode",
+                    options=list(RESOLUTION_MODES),
+                    default="scale_factor",
+                    optional=True,
+                    tooltip=(
+                        "How the output size is chosen. scale_factor: output_scale x the input (0 = native 2x/4x). "
+                        "target_megapixels: about target_megapixels million pixels, aspect ratio kept. "
+                        "target_longest_edge / target_shortest_edge: that side becomes exactly target_edge, aspect "
+                        "ratio kept. target_dimensions: exactly target_width x target_height (see fit_mode). The "
+                        "target modes are computed for every image, so one setting handles inputs of any size; only "
+                        "target_dimensions gives every image the same width and height."
+                    ),
+                ),
+                io.Float.Input(
+                    "target_megapixels",
+                    default=4.0,
+                    min=0.01,
+                    max=256.0,
+                    step=0.01,
+                    optional=True,
+                    tooltip=(
+                        "target_megapixels mode: output size in millions of pixels (each side rounded to whole "
+                        "pixels, aspect ratio kept). Ignored by the other modes."
+                    ),
+                ),
+                io.Int.Input(
+                    "target_edge",
+                    default=2048,
+                    min=1,
+                    max=MAX_TARGET_SIDE,
+                    step=1,
+                    optional=True,
+                    tooltip=(
+                        "target_longest_edge / target_shortest_edge modes: length in pixels of that side. Ignored by "
+                        "the other modes."
+                    ),
+                ),
+                io.Int.Input(
+                    "target_width",
+                    default=2048,
+                    min=1,
+                    max=MAX_TARGET_SIDE,
+                    step=1,
+                    optional=True,
+                    tooltip="target_dimensions mode: final width in pixels. Ignored by the other modes.",
+                ),
+                io.Int.Input(
+                    "target_height",
+                    default=2048,
+                    min=1,
+                    max=MAX_TARGET_SIDE,
+                    step=1,
+                    optional=True,
+                    tooltip="target_dimensions mode: final height in pixels. Ignored by the other modes.",
+                ),
+                io.Combo.Input(
+                    "fit_mode",
+                    options=list(FIT_MODES),
+                    default="pad",
+                    optional=True,
+                    tooltip=(
+                        "target_dimensions mode: how the image fills the canvas. pad: scaled to fit inside, centred, "
+                        "black border (transparent for RGBA), nothing is cut off. crop: scaled to cover the canvas, "
+                        "centred, the excess is cut off (direct_fractional restores only the visible part). stretch: "
+                        "width and height scaled independently; distorts faces and objects, and restoration at "
+                        "unequal scales is uncalibrated."
+                    ),
+                ),
+                io.Combo.Input(
+                    "oversized_input_policy",
+                    options=list(OVERSIZED_POLICIES),
+                    default="downsample",
+                    optional=True,
+                    tooltip=(
+                        "Target modes, when the target is smaller than the input. downsample: antialiased bicubic "
+                        "reduction only, no model work. downsample_restore: reduce, then restore at that size (1x) "
+                        "with the selected settings. keep_original: return the input unchanged (the output then does "
+                        "not meet the target)."
+                    ),
+                ),
+                io.Combo.Input(
+                    "at_target_policy",
+                    options=list(AT_TARGET_POLICIES),
+                    default="passthrough",
+                    optional=True,
+                    tooltip=(
+                        "Target modes, when the input already has the target size. passthrough: returned unchanged "
+                        "(no model work, no resampling; pad/crop still apply). restore: restored at 1x with the "
+                        "selected settings."
+                    ),
+                ),
+                io.Combo.Input(
+                    "large_upscale_policy",
+                    options=list(LARGE_UPSCALE_POLICIES),
+                    default="error",
+                    optional=True,
+                    tooltip=(
+                        "Target modes, when the target needs more enlargement than the restoration supports (4x for "
+                        "direct_fractional, the calibration family's scale for calibrated). error: stop with an "
+                        "explanation. restore_then_resize: restore at the largest supported scale, then enlarge the "
+                        "rest with ordinary bicubic interpolation (not generative)."
                     ),
                 ),
             ],
@@ -296,6 +414,15 @@ class KandinskyImageSRUpscale(io.ComfyNode):
         restoration_mode: str = "calibrated",
         correction_strength: float = 1.0,
         reconstruction: str = "latent",
+        resolution_mode: str = "scale_factor",
+        target_megapixels: float = 4.0,
+        target_edge: int = 2048,
+        target_width: int = 2048,
+        target_height: int = 2048,
+        fit_mode: str = "pad",
+        oversized_input_policy: str = "downsample",
+        at_target_policy: str = "passthrough",
+        large_upscale_policy: str = "error",
     ) -> io.NodeOutput:
         if not isinstance(sr_model, KandinskySRModel):
             origin = type(sr_model).__module__
@@ -319,6 +446,15 @@ class KandinskyImageSRUpscale(io.ComfyNode):
             restoration_mode=restoration_mode,
             correction_strength=correction_strength,
             reconstruction=reconstruction,
+            resolution_mode=resolution_mode,
+            target_megapixels=target_megapixels,
+            target_edge=target_edge,
+            target_width=target_width,
+            target_height=target_height,
+            fit_mode=fit_mode,
+            oversized_input_policy=oversized_input_policy,
+            at_target_policy=at_target_policy,
+            large_upscale_policy=large_upscale_policy,
         )
         return io.NodeOutput(output)
 

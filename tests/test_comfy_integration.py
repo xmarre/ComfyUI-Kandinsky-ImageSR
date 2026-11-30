@@ -88,6 +88,18 @@ def env(comfy, tmp_path_factory):
 
 VAE_WEIGHTS = "diffusion_pytorch_model.safetensors"
 
+TARGET_INPUTS = [
+    "resolution_mode",
+    "target_megapixels",
+    "target_edge",
+    "target_width",
+    "target_height",
+    "fit_mode",
+    "oversized_input_policy",
+    "at_target_policy",
+    "large_upscale_policy",
+]
+
 
 def _options(spec):
     """Combo options in either the legacy ``[options]`` or the ``("COMBO", {"options"})`` format."""
@@ -147,6 +159,7 @@ def test_node_registration_and_schema(env):
         "restoration_mode",
         "correction_strength",
         "reconstruction",
+        *TARGET_INPUTS,
     ]
     assert optional["vae"][0] == "VAE"
     # new widget: optional, appended after the existing widgets, default = native size
@@ -938,8 +951,10 @@ def test_runtime_signature_is_backward_compatible(env):
         "restoration_mode",
         "correction_strength",
         "reconstruction",
+        *TARGET_INPUTS,
     ]
     defaults = {k: v.default for k, v in inspect.signature(runtime.upscale).parameters.items()}
+    assert defaults["resolution_mode"] == "scale_factor"
     assert defaults["output_scale"] == 0.0 and defaults["restoration_mode"] == "calibrated"
     assert defaults["correction_strength"] == 1.0 and defaults["reconstruction"] == "latent"
     model = _load(env)
@@ -1240,7 +1255,7 @@ def test_native_output_is_released_when_assembly_fails(env, monkeypatch, failure
 
 def test_direct_mode_schema_is_appended_and_optional(env):
     optional = env["upscale"].GET_NODE_INFO_V1()["input"]["optional"]
-    assert list(optional) == ["vae", "output_scale", "restoration_mode", "correction_strength", "reconstruction"]
+    assert list(optional)[:5] == ["vae", "output_scale", "restoration_mode", "correction_strength", "reconstruction"]
     assert _options(optional["restoration_mode"]) == ["calibrated", "direct_fractional"]
     assert optional["restoration_mode"][1]["default"] == "calibrated"
     spec = optional["correction_strength"][1]
